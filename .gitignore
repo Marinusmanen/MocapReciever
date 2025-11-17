@@ -1,0 +1,117 @@
+############################
+# Visual Studio
+############################
+
+# User-specific files
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# User-specific files (MonoDevelop/Xamarin Studio)
+*.userprefs
+
+# Mono Auto Generated Files
+mono_crash.*
+
+############################
+# Build results
+############################
+[Dd]ebug/
+[Dd]ebugPublic/
+[Rr]elease/
+[Rr]eleases/
+x64/
+x86/
+ARM/
+ARM64/
+bld/
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# CMake build folders
+[Cc]MakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+############################
+# Visual Studio cache files
+############################
+
+# IntelliSense
+*.ipch
+.ipch/
+
+# Visual Studio database files
+*.VC.db
+*.VC.VC.opendb
+
+# Auto-generated browse info
+*.sdf
+*.opensdf
+
+############################
+# Other VS files
+############################
+*.ilk
+*.pdb
+*.idb
+
+# Profiling
+*.psess
+*.vsp
+*.vsps
+*.vspx
+*.sap
+
+# Test results
+[Tt]est[Rr]esult*/
+[Aa]ppPackages/
+[Ll]ocalState/
+*.appx
+*.appxbundle
+*.appxupload
+
+############################
+# NuGet packages
+############################
+packages/
+*.nupkg
+*.snupkg
+
+############################
+# OS-specific files
+############################
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# macOS
+.DS_Store
+
+############################
+# IDE-specific (VS Code)
+############################
+.vscode/
+
+############################
+# Visual Studio settings folder
+############################
+.vs/
+
+############################
+# Other misc.
+############################
+*.cache
+*.tmp
+*.log
+*.tlog
+*.res
+*.exe
+*.dll
+*.lib
+*.exp
