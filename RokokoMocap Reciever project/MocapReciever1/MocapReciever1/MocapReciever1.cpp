@@ -414,7 +414,7 @@ int main()
 		float right = top * aspect;
 		glFrustum(-right, right, -top, top, nearp, farp);
 
-		DrawSkeletonOpenGL();
+		DrawSkeletonHierarchical();
 
 		// ImGui UI: status & mode controls
 		ImGui_ImplOpenGL3_NewFrame();

@@ -134,6 +134,7 @@
     <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_tables.cpp" />
     <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_widgets.cpp" />
     <ClCompile Include="MocapReciever1.cpp" />
+    <ClCompile Include="SkeletonDrawer.cpp" />
     <ClCompile Include="TextRenderer.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -147,6 +148,7 @@
     <ClInclude Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imstb_textedit.h" />
     <ClInclude Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imstb_truetype.h" />
     <ClInclude Include="Header.h" />
+    <ClInclude Include="SkeletonDrawer.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

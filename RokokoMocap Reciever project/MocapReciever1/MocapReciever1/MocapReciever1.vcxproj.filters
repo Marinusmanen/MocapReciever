@@ -42,6 +42,9 @@
     <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\backends\imgui_impl_opengl3.cpp">
       <Filter>Resource Files</Filter>
     </ClCompile>
+    <ClCompile Include="SkeletonDrawer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Header.h">
@@ -72,6 +75,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imstb_truetype.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SkeletonDrawer.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
