@@ -126,13 +126,13 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\backends\imgui_impl_glfw.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\backends\imgui_impl_opengl3.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_demo.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_draw.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_tables.cpp" />
-    <ClCompile Include="..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_widgets.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\backends\imgui_impl_glfw.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\backends\imgui_impl_opengl3.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_demo.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_draw.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_tables.cpp" />
+    <ClCompile Include="..\..\..\..\..\..\Assets\IMGUI\imgui-master\imgui-master\imgui_widgets.cpp" />
     <ClCompile Include="MocapReciever1.cpp" />
     <ClCompile Include="TextRenderer.cpp" />
   </ItemGroup>
