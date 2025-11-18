@@ -1,13 +1,7 @@
 // MoCapReceiver.cpp
-// Windows 11 x64, Visual Studio 2022
-// Dependencies: Winsock2, GLFW, GLM, OpenGL, ImGui
-//
-// Dit bestand ondersteunt twee modi:
-// - Studio mode (tekst/JSON via port 14043)
-// - Direct suit mode (raw IMU broadcast, standaard port 5000)
-//
-// Om te wisselen: gebruik de ImGui toggle in het venster; thread wordt automatisch herstart.
+#define WIN32_LEAN_AND_MEAN
 
+// Winsock2 before windows.h is best-practice to avoid winsock.h conflicts.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -22,103 +16,79 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring> // memcpy
+#include <cmath>   // isfinite
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <glm/gtx/norm.hpp>
-#include <glm/gtx/component_wise.hpp>
 
 #include <GLFW/glfw3.h>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 
+#include "MoCapData.h"
+#include "SkeletonDrawer.h"
+
 #pragma comment(lib, "ws2_32.lib") // Winsock
 
-// ----------------------------- Types & Globals -----------------------------
-struct Bone {
-	std::string name;
-	glm::quat rotation;
-};
-
-static std::vector<Bone> g_skeleton;
-static std::mutex g_skeletonMutex;
-
-static std::atomic<bool> g_running{ false }; // controls the udp thread loop
-static std::atomic<bool> g_hasReceivedData{ false };
-static std::atomic<bool> g_directMode{ false }; // false = Studio (14043), true = Direct Suit (5000)
+// Globals local to this module
+static std::atomic<bool> g_running{ false };
+static std::atomic<bool> g_directMode{ false };
 static std::atomic<unsigned short> g_listenPort{ 14043 };
 
 static SOCKET g_recvSocket = INVALID_SOCKET;
 static std::thread g_udpThread;
 
-// Plausibele mapping voor 19 IMU sensoren (pas aan als jouw suit anders indexeert)
 static const char* g_defaultBoneNames19[] = {
 	"pelvis", "spine_lower", "spine_mid", "spine_upper", "neck",
 	"head",
 	"left_shoulder", "left_upper_arm", "left_lower_arm", "left_hand",
 	"right_shoulder", "right_upper_arm", "right_lower_arm", "right_hand",
 	"left_upper_leg", "left_lower_leg", "left_foot",
-	"right_upper_leg", "right_lower_leg" // soms extra foot etc.
+	"right_upper_leg", "right_lower_leg"
 };
 
-// ----------------------------- Helpers -----------------------------
-static void CommitSkeleton(const std::vector<glm::quat>& quats, bool quatsAreLocal = true) {
+static void CommitSkeleton(const std::vector<glm::quat>& quats) {
 	std::vector<Bone> out;
-	size_t count = quats.size();
-	for (size_t i = 0; i < count; ++i) {
+	out.reserve(quats.size());
+	for (size_t i = 0; i < quats.size(); ++i) {
 		std::string name = (i < (sizeof(g_defaultBoneNames19) / sizeof(g_defaultBoneNames19[0]))) ? g_defaultBoneNames19[i] : ("bone_" + std::to_string(i));
 		out.push_back({ name, quats[i] });
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_skeletonMutex);
-		g_skeleton.clear();
 		g_skeleton = std::move(out);
 		g_hasReceivedData.store(true);
 	}
 }
 
-// Probeer text-based formaat (zoals eerder: "Bone;qx,qy,qz,qw|...")
 static bool TryParseTextBones(const std::string& msg) {
-	// quick heuristic: if contains ';' and ',' then parse like before
 	if (msg.find(';') == std::string::npos) return false;
 	std::vector<glm::quat> parsed;
 	size_t start = 0;
 	while (start < msg.size()) {
 		size_t sepPipe = msg.find('|', start);
 		std::string token;
-		if (sepPipe == std::string::npos) {
-			token = msg.substr(start);
-			start = msg.size();
-		}
-		else {
-			token = msg.substr(start, sepPipe - start);
-			start = sepPipe + 1;
-		}
+		if (sepPipe == std::string::npos) { token = msg.substr(start); start = msg.size(); }
+		else { token = msg.substr(start, sepPipe - start); start = sepPipe + 1; }
 		if (token.empty()) continue;
 		size_t sepSemi = token.find(';');
 		if (sepSemi == std::string::npos) continue;
-		std::string name = token.substr(0, sepSemi);
 		std::string qstr = token.substr(sepSemi + 1);
-		float qx = 0, qy = 0, qz = 0, qw = 1;
 		std::replace(qstr.begin(), qstr.end(), ',', ' ');
 		std::istringstream iss(qstr);
+		float qx = 0, qy = 0, qz = 0, qw = 1;
 		if (!(iss >> qx >> qy >> qz >> qw)) continue;
 		parsed.push_back(glm::quat(qw, qx, qy, qz));
 	}
-	if (!parsed.empty()) {
-		CommitSkeleton(parsed);
-		return true;
-	}
+	if (!parsed.empty()) { CommitSkeleton(parsed); return true; }
 	return false;
 }
 
-// Probeer JSON-ish minimal parse (very simple, looks for "rotation":[qx,qy,qz,qw] patterns) - best-effort
 static bool TryParseJsonLite(const std::string& msg) {
-	// Very naive: scan for occurrences of '[' followed by 4 numbers and treat them as a quaternion sequence
-	// This won't be robust for full Rokoko JSON but can catch simple arrays
 	std::vector<glm::quat> parsed;
 	size_t pos = 0;
 	while (true) {
@@ -127,7 +97,6 @@ static bool TryParseJsonLite(const std::string& msg) {
 		size_t q = msg.find(']', p + 1);
 		if (q == std::string::npos) break;
 		std::string inner = msg.substr(p + 1, q - p - 1);
-		// count numbers
 		std::istringstream iss(inner);
 		std::vector<float> nums;
 		float v;
@@ -135,38 +104,22 @@ static bool TryParseJsonLite(const std::string& msg) {
 			nums.push_back(v);
 			if (iss.peek() == ',') iss.get();
 		}
-		// if we find groups of 4 floats, interpret as quat (qx,qy,qz,qw)
 		if (nums.size() >= 4) {
-			// take first 4 as a quaternion
-			for (size_t i = 0; i + 3 < nums.size(); i += 4) {
-				float qx = nums[i];
-				float qy = nums[i + 1];
-				float qz = nums[i + 2];
-				float qw = nums[i + 3];
-				parsed.push_back(glm::quat(qw, qx, qy, qz));
-			}
+			for (size_t i = 0; i + 3 < nums.size(); i += 4)
+				parsed.push_back(glm::quat(nums[i + 3], nums[i], nums[i + 1], nums[i + 2]));
 		}
 		pos = q + 1;
 	}
-	if (!parsed.empty()) {
-		CommitSkeleton(parsed);
-		return true;
-	}
+	if (!parsed.empty()) { CommitSkeleton(parsed); return true; }
 	return false;
 }
 
-// Probeer raw binary suit packet parsing (common format: 19 quats * 4 floats = 304 bytes)
-// returns true on success
 static bool TryParseRawSuitPacket(const char* data, int bytes) {
-	// Common expected sizes: 19*4*4 = 304 bytes. We'll also accept 20*16 = 320, etc.
-	const int quatBytes = 16; // 4 floats * 4 bytes
+	const int quatBytes = 16;
 	if (bytes < quatBytes) return false;
-	// See how many quaternions we can extract
 	int possibleQuats = bytes / quatBytes;
 	if (possibleQuats < 3) return false;
-	std::vector<glm::quat> quats;
-	quats.reserve(possibleQuats);
-	// Assume little-endian float IEEE754
+	std::vector<glm::quat> quats; quats.reserve(possibleQuats);
 	for (int i = 0; i < possibleQuats; ++i) {
 		int offset = i * quatBytes;
 		float qx = 0, qy = 0, qz = 0, qw = 1;
@@ -174,27 +127,19 @@ static bool TryParseRawSuitPacket(const char* data, int bytes) {
 		std::memcpy(&qy, data + offset + 4, sizeof(float));
 		std::memcpy(&qz, data + offset + 8, sizeof(float));
 		std::memcpy(&qw, data + offset + 12, sizeof(float));
-		// Basic sanity: ignore NaNs or huge values
 		if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) break;
-		// Normalize quaternion to be safe
-		glm::quat q = glm::quat(qw, qx, qy, qz);
+		glm::quat q(qw, qx, qy, qz);
 		if (glm::length2(q) < 1e-6f) q = glm::quat(1, 0, 0, 0);
 		else q = glm::normalize(q);
 		quats.push_back(q);
 	}
 	if (quats.empty()) return false;
-	// Commit only if reasonable count (e.g. >= 10 or equal to 19)
-	if ((int)quats.size() >= 10 || (int)quats.size() == 19) {
-		CommitSkeleton(quats);
-		return true;
-	}
+	if ((int)quats.size() >= 10 || (int)quats.size() == 19) { CommitSkeleton(quats); return true; }
 	return false;
 }
 
-// ----------------------------- UDP Receive Thread (multi-mode) -----------------------------
 static void UDPLoopMultiMode(unsigned short port)
 {
-	// Start WSA per-thread
 	WSADATA wsaData;
 	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
 		std::cerr << "[UDP] WSAStartup failed\n";
@@ -208,9 +153,8 @@ static void UDPLoopMultiMode(unsigned short port)
 		return;
 	}
 
-	// Allow address reuse (helpful)
-	char opt = 1;
-	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+	int opt = 1;
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
 	sockaddr_in addr{};
 	addr.sin_family = AF_INET;
@@ -237,9 +181,10 @@ static void UDPLoopMultiMode(unsigned short port)
 
 		timeval tv{};
 		tv.tv_sec = 0;
-		tv.tv_usec = 200 * 1000; // 200ms
+		tv.tv_usec = 200000; // 200ms
 
-		int sel = select(0, &readfds, nullptr, nullptr, &tv);
+		// nfds should be (sock + 1) on Windows too; cast to int
+		int sel = select((int)sock + 1, &readfds, nullptr, nullptr, &tv);
 		if (sel == SOCKET_ERROR) {
 			std::cerr << "[UDP] select error: " << WSAGetLastError() << "\n";
 			break;
@@ -260,83 +205,24 @@ static void UDPLoopMultiMode(unsigned short port)
 			}
 			if (bytes <= 0) continue;
 
-			// First try text-based parse (Studio custom/text or my previous format)
 			std::string msg(buffer.data(), bytes);
 			bool parsed = false;
 
 			if (!g_directMode.load()) {
-				// Studio mode - try text or simple JSON-like
-				parsed = TryParseTextBones(msg);
-				if (!parsed) parsed = TryParseJsonLite(msg);
-				if (!parsed) {
-					// debug print for unknown payload (optional)
-					// std::cout << "[UDP] Unrecognized studio payload, first 80 chars: " << msg.substr(0, std::min<size_t>(msg.size(),80)) << "\n";
-				}
-				else {
-					// parsed as studio
-					// debug: std::cout << "[UDP] Parsed studio packet, bytes="<<bytes<<"\n";
-				}
+				parsed = TryParseTextBones(msg) || TryParseJsonLite(msg);
 			}
 			else {
-				// Direct suit mode - prefer raw binary; but also accept text if suit in debug mode sends ascii
-				parsed = TryParseRawSuitPacket(buffer.data(), bytes);
-				if (!parsed) {
-					// fallback to text/json parse if raw parse fails
-					parsed = TryParseTextBones(msg);
-					if (!parsed) parsed = TryParseJsonLite(msg);
-				}
-				if (parsed) {
-					// debug: std::cout << "[UDP] Parsed direct-suit packet, bytes="<<bytes<<"\n";
-				}
-				else {
-					// unknown packet
-					// std::cout << "[UDP] Unknown direct packet size="<<bytes<<"\n";
-				}
+				parsed = TryParseRawSuitPacket(buffer.data(), bytes) || TryParseTextBones(msg) || TryParseJsonLite(msg);
 			}
 		}
 	}
 
-	// cleanup
 	closesocket(sock);
 	g_recvSocket = INVALID_SOCKET;
 	WSACleanup();
 	std::cout << "[UDP] UDP thread finished\n";
 }
 
-// ----------------------------- OpenGL Skeleton Drawing -----------------------------
-void DrawSkeletonOpenGL()
-{
-	std::lock_guard<std::mutex> lock(g_skeletonMutex);
-
-	if (!g_hasReceivedData.load()) return;
-
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
-	glTranslatef(0.0f, 0.0f, -2.5f);
-
-	float baseX = -((float)g_skeleton.size() * 0.15f) / 2.0f;
-
-	glLineWidth(2.0f);
-	glBegin(GL_LINES);
-	for (const auto& b : g_skeleton) {
-		glm::vec3 localDir = glm::vec3(0.0f, 0.35f, 0.0f);
-		glm::vec3 worldDir = glm::rotate(b.rotation, localDir);
-
-		std::hash<std::string> hasher;
-		size_t h = hasher(b.name);
-		float r = ((h >> 0) & 0xFF) / 255.0f;
-		float g = ((h >> 8) & 0xFF) / 255.0f;
-		float bl = ((h >> 16) & 0xFF) / 255.0f;
-
-		glColor3f(r, g, bl);
-		glVertex3f(baseX, 0.0f, 0.0f);
-		glVertex3f(baseX + worldDir.x, worldDir.y, worldDir.z);
-		baseX += 0.15f;
-	}
-	glEnd();
-}
-
-// ----------------------------- Thread control helpers -----------------------------
 static void StartUDPThread(unsigned short port, bool directMode) {
 	if (g_running.load()) return;
 	g_directMode.store(directMode);
@@ -348,7 +234,6 @@ static void StartUDPThread(unsigned short port, bool directMode) {
 static void StopUDPThread() {
 	if (!g_running.load()) return;
 	g_running.store(false);
-	// close socket to break recv
 	if (g_recvSocket != INVALID_SOCKET) {
 		closesocket(g_recvSocket);
 		g_recvSocket = INVALID_SOCKET;
@@ -356,10 +241,20 @@ static void StopUDPThread() {
 	if (g_udpThread.joinable()) g_udpThread.join();
 }
 
-// ----------------------------- Main -----------------------------
+// Small calibration util
+void CalibrateSkeleton() {
+	std::lock_guard<std::mutex> lk(g_skeletonMutex);
+	if (g_skeleton.empty()) return;
+	g_calibrationOffsets.clear();
+	g_calibrationOffsets.resize(g_skeleton.size());
+	for (size_t i = 0; i < g_skeleton.size(); ++i)
+		g_calibrationOffsets[i] = glm::inverse(g_skeleton[i].rotation);
+	g_isCalibrated.store(true);
+	std::cout << "[CALIBRATION] saved offsets for " << g_skeleton.size() << " bones\n";
+}
+
 int main()
 {
-	// Start default in Studio mode on port 14043
 	StartUDPThread(14043, false);
 
 	if (!glfwInit()) {
@@ -370,7 +265,7 @@ int main()
 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-	GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCapReceiver - Reciever Window", nullptr, nullptr);
+	GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCapReceiver - Receiver Window", nullptr, nullptr);
 	if (!window) {
 		std::cerr << "[GLFW] create window failed\n";
 		glfwTerminate();
@@ -379,7 +274,7 @@ int main()
 	}
 
 	glfwMakeContextCurrent(window);
-	glfwSwapInterval(1); // vsync on
+	glfwSwapInterval(1);
 
 	glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LEQUAL);
@@ -393,7 +288,6 @@ int main()
 	ImGui_ImplGlfw_InitForOpenGL(window, true);
 	ImGui_ImplOpenGL3_Init("#version 130");
 
-	// Main loop
 	while (!glfwWindowShouldClose(window)) {
 		glfwPollEvents();
 
@@ -416,43 +310,23 @@ int main()
 
 		DrawSkeletonHierarchical();
 
-		// ImGui UI: status & mode controls
+		// ImGui UI
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		ImGui::NewFrame();
 
 		ImGui::Begin("Status / Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
 		ImGui::Text("Listening port: %u", g_listenPort.load());
-		ImGui::Checkbox("Direct suit mode (raw broadcast port 5000)", (bool*)&g_directMode);
-
-		// If user toggles g_directMode via the checkbox, restart UDP thread with correct port
-		static bool previousDirect = g_directMode.load();
-		if (previousDirect != g_directMode.load()) {
-			// restart thread
+		bool dm = g_directMode.load();
+		if (ImGui::Checkbox("Direct suit mode (raw broadcast port 5000)", &dm)) {
 			StopUDPThread();
-			if (g_directMode.load()) StartUDPThread(5000, true);
-			else StartUDPThread(14043, false);
-			previousDirect = g_directMode.load();
-		}
-
-		// Manual controls
-		if (ImGui::Button("Restart UDP Listener")) {
-			StopUDPThread();
-			if (g_directMode.load()) StartUDPThread(5000, true);
+			if (dm) StartUDPThread(5000, true);
 			else StartUDPThread(14043, false);
 		}
-		if (ImGui::Button("Clear Skeleton")) {
-			std::lock_guard<std::mutex> lock(g_skeletonMutex);
-			g_skeleton.clear();
-			g_hasReceivedData.store(false);
-		}
+		if (ImGui::Button("Calibrate")) CalibrateSkeleton();
 		ImGui::Text("Has received data: %s", g_hasReceivedData.load() ? "YES" : "NO");
-		ImGui::Text("Mode: %s", g_directMode.load() ? "Direct Suit" : "Studio");
-		ImGui::Separator();
-		ImGui::TextWrapped("Notes: For Direct Suit mode, make sure suit is in WiFi broadcast mode and your firewall allows UDP on port 5000.");
 		ImGui::End();
 
-		// Render ImGui
 		ImGui::Render();
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
@@ -460,7 +334,6 @@ int main()
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
 
-	// Cleanup
 	StopUDPThread();
 
 	ImGui_ImplOpenGL3_Shutdown();

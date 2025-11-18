@@ -1,18 +1,5 @@
 // SkeletonDrawer.h
 #pragma once
-#include <vector>
-#include <mutex>
-#include <glm/glm.hpp>
-#include <glm/gtc/quaternion.hpp>
 
-struct Bone {
-	std::string name;
-	glm::quat rotation;
-};
-
-extern std::vector<Bone> g_skeleton;
-extern std::mutex g_skeletonMutex;
-extern std::atomic<bool> g_hasReceivedData;
-
+/// Tekent het hiërarchische skeleton. Zorg dat GL-context actief is voordat je deze aanroept.
 void DrawSkeletonHierarchical();
-#pragma once
