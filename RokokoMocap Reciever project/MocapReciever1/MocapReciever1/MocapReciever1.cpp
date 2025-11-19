@@ -1,6 +1,7 @@
 // MoCapReceiver.cpp
 #define WIN32_LEAN_AND_MEAN
 
+// Winsock2 BEFORE windows.h
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -16,12 +17,12 @@
 #include <chrono>
 #include <cstring>
 #include <cmath>
+#include <iomanip>
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtx/quaternion.hpp>
-#include <glm/gtx/norm.hpp>
 
 #include <GLFW/glfw3.h>
 #include "imgui.h"
@@ -30,19 +31,12 @@
 
 #include "MoCapData.h"
 #include "SkeletonDrawer.h"
+#include "Header.h"
 
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "opengl32.lib")
 
-using clock_ti = std::chrono::high_resolution_clock;
-
-static std::atomic<bool> g_running{ false };
-static std::atomic<bool> g_directMode{ false };
-static std::atomic<unsigned short> g_listenPort{ 14043 };
-
-static SOCKET g_recvSocket = INVALID_SOCKET;
-static std::thread g_udpThread;
-
-// default 19 names (used when fewer or when mapping identity)
+// Default bone names (19)
 static const char* g_defaultBoneNames19[] = {
 	"pelvis","spine_lower","spine_mid","spine_upper","neck","head",
 	"left_shoulder","left_upper_arm","left_lower_arm","left_hand",
@@ -51,72 +45,114 @@ static const char* g_defaultBoneNames19[] = {
 	"right_upper_leg","right_lower_leg"
 };
 
-// mapping: by default identity (suit index -> skeleton index). You can change later.
-static std::vector<int> g_indexMap; // empty -> lazy init in CommitSkeleton
+// UDP thread + control
+static std::atomic<bool> g_running{ false };
+static std::atomic<bool> g_directMode{ false };
+static std::atomic<unsigned short> g_listenPort{ 14043 };
 
-// smoothing parameters
-static float g_smoothingTau = 0.08f; // smoothing time constant (seconds) - lower -> more responsive
-static float g_minSlerpAlpha = 0.02f; // minimum alpha to avoid freeze
+static SOCKET g_recvSocket = INVALID_SOCKET;
+static std::thread g_udpThread;
 
-// last frame time
+// smoothing & mapping
+static std::vector<int> g_indexMap;
+static float g_smoothingTau = 0.08f;
+static float g_minSlerpAlpha = 0.02f;
+using clock_ti = std::chrono::high_resolution_clock;
 static clock_ti::time_point g_lastFrameTime = clock_ti::now();
 
+// Unity sender
+static SOCKET g_udpSend = INVALID_SOCKET;
+static sockaddr_in g_unityAddr{};
+static bool g_udpSendInit = false;
+
+void InitUnitySender(const char* ip = "127.0.0.1", unsigned short port = 7000) {
+	if (g_udpSendInit) return;
+	WSADATA wsa{};
+	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+	g_udpSend = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (g_udpSend == INVALID_SOCKET) return;
+	memset(&g_unityAddr, 0, sizeof(g_unityAddr));
+	g_unityAddr.sin_family = AF_INET;
+	g_unityAddr.sin_port = htons(port);
+	inet_pton(AF_INET, ip, &g_unityAddr.sin_addr);
+	g_udpSendInit = true;
+}
+
+void SendSkeletonToUnity() {
+	if (!g_udpSendInit) InitUnitySender();
+	if (!g_udpSendInit) return;
+
+	// build compact JSON from current g_skeleton
+	std::lock_guard<std::mutex> lk(g_skeletonMutex);
+	if (g_skeleton.empty()) return;
+
+	std::ostringstream ss;
+	ss << "{ \"bones\": [";
+	for (size_t i = 0; i < g_skeleton.size(); ++i) {
+		const Bone& b = g_skeleton[i];
+		glm::quat q = b.rotation();
+		ss << "{"
+			<< "\"name\":\"" << b.name << "\","
+			<< "\"w\":" << std::setprecision(7) << q.w << ","
+			<< "\"x\":" << std::setprecision(7) << q.x << ","
+			<< "\"y\":" << std::setprecision(7) << q.y << ","
+			<< "\"z\":" << std::setprecision(7) << q.z
+			<< "}";
+		if (i + 1 < g_skeleton.size()) ss << ",";
+	}
+	ss << "] }";
+	std::string msg = ss.str();
+	sendto(g_udpSend, msg.c_str(), (int)msg.size(), 0, (sockaddr*)&g_unityAddr, sizeof(g_unityAddr));
+}
+
+// Commit skeleton quaternions (from parsed packet)
 static void CommitSkeleton(const std::vector<glm::quat>& quats) {
-	// lazy init map
+	// initialize index map if empty
 	if (g_indexMap.empty()) {
 		g_indexMap.resize(quats.size());
-		for (size_t i = 0; i < quats.size(); ++i) {
-			// by default map the first 19 quats to the 19 default bone names,
-			// otherwise identity mapping
-			g_indexMap[i] = (i < 19) ? (int)i : (int)i;
-		}
+		for (size_t i = 0; i < quats.size(); ++i) g_indexMap[i] = (int)i;
+		// by default identity mapping; user can modify later if desired
 	}
 
-	// time-based alpha
+	// compute per-frame smoothing alpha
 	auto now = clock_ti::now();
 	std::chrono::duration<float> dt = now - g_lastFrameTime;
 	float delta = std::max(1e-4f, dt.count());
 	g_lastFrameTime = now;
-	// convert tau to alpha for slerp (exponential smoothing)
 	float alpha = 1.0f - std::exp(-delta / g_smoothingTau);
 	alpha = std::max(alpha, g_minSlerpAlpha);
 
 	// ensure prevQuats size
-	if (g_prevQuats.size() != quats.size()) {
-		g_prevQuats = quats; // initialize straight away
-	}
+	if (g_prevQuats.size() != quats.size()) g_prevQuats = quats;
 
 	std::vector<Bone> out;
 	out.reserve(quats.size());
-	int committed = 0;
 
 	for (size_t src = 0; src < quats.size(); ++src) {
 		int dst = (src < g_indexMap.size()) ? g_indexMap[src] : (int)src;
 		if (dst < 0) continue;
 
-		// smoothing in suit-space
+		// smooth in source space
 		glm::quat prev = (src < g_prevQuats.size()) ? g_prevQuats[src] : quats[src];
 		glm::quat smooth = glm::slerp(prev, quats[src], alpha);
 		g_prevQuats[src] = smooth;
 
-		// apply calibration offset if available (offsets are precomputed such that: local * offset -> rest)
-		glm::quat finalQuat = smooth;
-		if (g_isCalibrated.load() && (size_t)src < g_calibrationOffsets.size()) {
-			finalQuat = smooth * g_calibrationOffsets[src];
+		// apply calibration offset if available
+		glm::quat final = smooth;
+		if (g_isCalibrated.load() && src < g_calibrationOffsets.size()) {
+			final = smooth * g_calibrationOffsets[src];
+			final = glm::normalize(final);
 		}
 
-		// ensure name
-		std::string name;
-		if ((size_t)dst < (sizeof(g_defaultBoneNames19) / sizeof(g_defaultBoneNames19[0]))) {
-			name = g_defaultBoneNames19[dst];
-		}
-		else {
-			name = std::string("bone_") + std::to_string(dst);
-		}
+		// store into Bone (dst-based name)
+		Bone b;
+		if ((size_t)dst < (sizeof(g_defaultBoneNames19) / sizeof(g_defaultBoneNames19[0])))
+			b.name = g_defaultBoneNames19[dst];
+		else
+			b.name = std::string("bone_") + std::to_string(dst);
 
-		// store in out using dst index ordering: we will push in increasing dst order later.
-		out.push_back({ name, finalQuat });
-		committed++;
+		b.setRotation(final);
+		out.push_back(b);
 	}
 
 	{
@@ -125,15 +161,11 @@ static void CommitSkeleton(const std::vector<glm::quat>& quats) {
 		g_hasReceivedData.store(true);
 	}
 
-	// debug
-	std::cout << "[COMMIT] Skeleton committed: bones=" << committed << " (srcCount=" << quats.size() << ")\n";
-	for (int i = 0; i < std::min(6, committed); ++i) {
-		glm::quat q = g_skeleton[i].rotation;
-		std::cout << "  [" << i << "] " << g_skeleton[i].name
-			<< " q(w,x,y,z)=(" << q.w << "," << q.x << "," << q.y << "," << q.z << ")\n";
-	}
+	// send to unity (non-blocking UDP)
+	SendSkeletonToUnity();
 }
 
+// parse simple "name;qx,qy,qz,qw|..." format
 static bool TryParseTextBones(const std::string& msg) {
 	if (msg.find(';') == std::string::npos) return false;
 	std::vector<glm::quat> parsed;
@@ -157,6 +189,7 @@ static bool TryParseTextBones(const std::string& msg) {
 	return false;
 }
 
+// very small JSON-ish array extractor: picks [a,b,c,d] sequences as quats
 static bool TryParseJsonLite(const std::string& msg) {
 	std::vector<glm::quat> parsed;
 	size_t pos = 0;
@@ -174,8 +207,9 @@ static bool TryParseJsonLite(const std::string& msg) {
 			if (iss.peek() == ',') iss.get();
 		}
 		if (nums.size() >= 4) {
-			for (size_t i = 0; i + 3 < nums.size(); i += 4)
+			for (size_t i = 0; i + 3 < nums.size(); i += 4) {
 				parsed.push_back(glm::quat(nums[i + 3], nums[i], nums[i + 1], nums[i + 2]));
+			}
 		}
 		pos = q + 1;
 	}
@@ -183,6 +217,7 @@ static bool TryParseJsonLite(const std::string& msg) {
 	return false;
 }
 
+// raw binary parse: little-endian floats qx,qy,qz,qw repeated
 static bool TryParseRawSuitPacket(const char* data, int bytes) {
 	const int quatBytes = 16;
 	if (bytes < quatBytes) return false;
@@ -197,17 +232,13 @@ static bool TryParseRawSuitPacket(const char* data, int bytes) {
 		std::memcpy(&qy, data + off + 4, sizeof(float));
 		std::memcpy(&qz, data + off + 8, sizeof(float));
 		std::memcpy(&qw, data + off + 12, sizeof(float));
-		if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) {
-			std::cout << "[RAW] NaN/Inf in quaternion idx=" << i << "\n";
-			break;
-		}
+		if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) break;
 		glm::quat q(qw, qx, qy, qz);
 		if (glm::length2(q) < 1e-6f) q = glm::quat(1, 0, 0, 0);
 		else q = glm::normalize(q);
 		parsed.push_back(q);
 	}
 	if (parsed.empty()) return false;
-	std::cout << "[RAW] Packet bytes=" << bytes << " | quats=" << parsed.size() << "\n";
 	if ((int)parsed.size() >= 10 || (int)parsed.size() == 19) {
 		CommitSkeleton(parsed);
 		return true;
@@ -218,17 +249,13 @@ static bool TryParseRawSuitPacket(const char* data, int bytes) {
 static void UDPLoopMultiMode(unsigned short port) {
 	WSADATA wsaData;
 	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-		std::cerr << "[UDP] WSAStartup failed\n";
-		return;
+		std::cerr << "[UDP] WSAStartup failed\n"; return;
 	}
 
 	SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-	if (sock == INVALID_SOCKET) {
-		std::cerr << "[UDP] socket() failed\n";
-		WSACleanup();
-		return;
-	}
+	if (sock == INVALID_SOCKET) { std::cerr << "[UDP] socket() failed\n"; WSACleanup(); return; }
 
+	// allow reuse
 	int opt = 1;
 	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
@@ -236,12 +263,9 @@ static void UDPLoopMultiMode(unsigned short port) {
 	addr.sin_family = AF_INET;
 	addr.sin_addr.s_addr = INADDR_ANY;
 	addr.sin_port = htons(port);
-
 	if (bind(sock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
 		std::cerr << "[UDP] bind failed: " << WSAGetLastError() << " on port " << port << "\n";
-		closesocket(sock);
-		WSACleanup();
-		return;
+		closesocket(sock); WSACleanup(); return;
 	}
 
 	g_recvSocket = sock;
@@ -254,31 +278,21 @@ static void UDPLoopMultiMode(unsigned short port) {
 		fd_set readfds;
 		FD_ZERO(&readfds);
 		FD_SET(sock, &readfds);
-
-		timeval tv{};
-		tv.tv_sec = 0;
-		tv.tv_usec = 200000;
-
+		timeval tv{}; tv.tv_sec = 0; tv.tv_usec = 200000;
 		int sel = select((int)sock + 1, &readfds, nullptr, nullptr, &tv);
-		if (sel == SOCKET_ERROR) {
-			std::cerr << "[UDP] select error: " << WSAGetLastError() << "\n";
-			break;
-		}
+		if (sel == SOCKET_ERROR) { std::cerr << "[UDP] select error: " << WSAGetLastError() << "\n"; break; }
 		if (sel == 0) continue;
-
 		if (FD_ISSET(sock, &readfds)) {
-			sockaddr_in sender{};
-			int senderLen = sizeof(sender);
+			sockaddr_in sender{}; int senderLen = sizeof(sender);
 			int bytes = recvfrom(sock, buffer.data(), (int)buffer.size(), 0, (sockaddr*)&sender, &senderLen);
 			if (bytes == SOCKET_ERROR) {
 				int e = WSAGetLastError();
 				if (e == WSAEWOULDBLOCK) continue;
-				std::cerr << "[UDP] recvfrom error: " << e << "\n";
-				continue;
+				std::cerr << "[UDP] recvfrom error: " << e << "\n"; continue;
 			}
 			if (bytes <= 0) continue;
 
-			// simple debug of sender
+			// debug
 			char addrStr[INET_ADDRSTRLEN] = { 0 };
 			inet_ntop(AF_INET, &sender.sin_addr, addrStr, sizeof(addrStr));
 			std::cout << "[UDP] packet from " << addrStr << ":" << ntohs(sender.sin_port) << " bytes=" << bytes << "\n";
@@ -292,7 +306,6 @@ static void UDPLoopMultiMode(unsigned short port) {
 				parsed = TryParseRawSuitPacket(buffer.data(), bytes) || TryParseTextBones(msg) || TryParseJsonLite(msg);
 			}
 			if (!parsed) {
-				// print short preview
 				std::string preview = msg.substr(0, std::min<size_t>(msg.size(), 120));
 				for (char& c : preview) if ((unsigned char)c < 32) c = '.';
 				std::cout << "[UDP] Unrecognized payload preview: \"" << preview << "\"\n";
@@ -312,7 +325,6 @@ static void StartUDPThread(unsigned short port, bool directMode) {
 	g_listenPort.store(port);
 	g_running.store(true);
 	g_udpThread = std::thread(UDPLoopMultiMode, port);
-	std::cout << "[UDP] started thread on port " << port << "\n";
 }
 
 static void StopUDPThread() {
@@ -323,36 +335,34 @@ static void StopUDPThread() {
 		g_recvSocket = INVALID_SOCKET;
 	}
 	if (g_udpThread.joinable()) g_udpThread.join();
-	std::cout << "[UDP] stopped thread\n";
 }
 
+// store current skeleton inverse as calibration offsets so applying them yields rest pose
 static void CalibrateRestPose() {
 	std::lock_guard<std::mutex> lk(g_skeletonMutex);
-	if (g_skeleton.empty()) {
-		std::cout << "[CALIBRATE] No skeleton data to calibrate.\n";
-		return;
-	}
+	if (g_skeleton.empty()) { std::cout << "[CALIBRATE] no skeleton\n"; return; }
 	g_calibrationOffsets.clear();
 	g_calibrationOffsets.resize(g_skeleton.size());
-	// We compute offset = inverse(current) * desiredRest. Using desiredRest = identity
 	for (size_t i = 0; i < g_skeleton.size(); ++i) {
-		// store inverse(current) so that applying (current * inverseCurrent) -> identity
-		g_calibrationOffsets[i] = glm::inverse(g_skeleton[i].rotation);
+		glm::quat q = g_skeleton[i].rotation();
+		// offset = inverse(current) * desiredRest; use desiredRest = identity => offset = inverse(current)
+		g_calibrationOffsets[i] = glm::inverse(q);
 	}
 	g_isCalibrated.store(true);
-	std::cout << "[CALIBRATE] Rest pose saved for " << g_skeleton.size() << " bones\n";
+	std::cout << "[CALIBRATE] saved offsets for " << g_skeleton.size() << " bones\n";
 }
 
+// MAIN
 int main() {
+	// start UDP listener in Studio mode by default
 	StartUDPThread(14043, false);
 
 	if (!glfwInit()) { std::cerr << "[GLFW] init failed\n"; StopUDPThread(); return -1; }
 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-	GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCapReceiver", nullptr, nullptr);
+	GLFWwindow* window = glfwCreateWindow(1000, 700, "MarinosMoCapReceiver (MMCR)", nullptr, nullptr);
 	if (!window) { std::cerr << "[GLFW] create window failed\n"; glfwTerminate(); StopUDPThread(); return -1; }
-
 	glfwMakeContextCurrent(window);
 	glfwSwapInterval(1);
 
@@ -360,6 +370,7 @@ int main() {
 	glDepthFunc(GL_LEQUAL);
 	glClearColor(0.1f, 0.12f, 0.14f, 1.0f);
 
+	// ImGui
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -367,30 +378,21 @@ int main() {
 	ImGui_ImplGlfw_InitForOpenGL(window, true);
 	ImGui_ImplOpenGL3_Init("#version 130");
 
+	TextRenderer textRenderer;
+	textRenderer.SetWaitingMessage(true);
+
 	while (!glfwWindowShouldClose(window)) {
 		glfwPollEvents();
-
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
 		int w, h; glfwGetFramebufferSize(window, &w, &h); if (h == 0) h = 1;
 		glViewport(0, 0, w, h);
 
-		glMatrixMode(GL_PROJECTION);
-		glLoadIdentity();
-		float aspect = (float)w / (float)h;
-		float fov = 45.0f;
-		float nearp = 0.1f, farp = 100.0f;
-		float top = tanf(glm::radians(fov) * 0.5f) * nearp;
-		float right = top * aspect;
-		glFrustum(-right, right, -top, top, nearp, farp);
-
-		DrawSkeletonHierarchical();
-
-		// ImGui
+		// (1) Begin ImGui frame
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		ImGui::NewFrame();
 
+		// (2) UI
 		ImGui::Begin("Status / Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
 		ImGui::Text("Listening port: %u", g_listenPort.load());
 		bool dm = g_directMode.load();
@@ -401,24 +403,27 @@ int main() {
 		}
 		if (ImGui::Button("Restart UDP Listener")) {
 			StopUDPThread();
-			StartUDPThread(g_listenPort.load(), g_directMode.load());
+			if (g_directMode.load()) StartUDPThread(5000, true);
+			else StartUDPThread(14043, false);
 		}
-
-		if (ImGui::Button("Calibrate (take current pose as rest)")) {
-			CalibrateRestPose();
-		}
+		if (ImGui::Button("Calibrate (current pose -> rest)")) CalibrateRestPose();
 		if (ImGui::Button("Clear Calibration")) {
 			g_calibrationOffsets.clear();
 			g_isCalibrated.store(false);
-			std::cout << "[CALIBRATE] Cleared calibration\n";
+			std::cout << "[CALIBRATE] cleared\n";
 		}
-
-		// smoothing slider
 		ImGui::SliderFloat("Smoothing Tau (s)", &g_smoothingTau, 0.005f, 0.5f, "%.3f");
 		ImGui::Text("Has received data: %s", g_hasReceivedData.load() ? "YES" : "NO");
+		ImGui::Text("Mode: %s", g_directMode.load() ? "Direct Suit" : "Studio");
 		ImGui::End();
 
+		// (3) Render ImGui = sluit het frame leeg af
 		ImGui::Render();
+
+		// (4) Teken skeleton (legacy OpenGL) NA ImGui::Render
+		DrawSkeletonHierarchical();
+
+		// (5) Render ImGui draw data
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
 		glfwSwapBuffers(window);
@@ -434,6 +439,6 @@ int main() {
 	glfwDestroyWindow(window);
 	glfwTerminate();
 
-	std::cout << "[Main] Exiting\n";
+	std::cout << "[Main] Exiting cleanly\n";
 	return 0;
 }
