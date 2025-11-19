@@ -32,6 +32,7 @@
 #include "MoCapData.h"
 #include "SkeletonDrawer.h"
 #include "Header.h"
+#include "UDPStreamer.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "opengl32.lib")
@@ -357,6 +358,8 @@ int main() {
 	// start UDP listener in Studio mode by default
 	StartUDPThread(14043, false);
 
+	InitUnityStreamer("127.0.0.1", 6000);
+
 	if (!glfwInit()) { std::cerr << "[GLFW] init failed\n"; StopUDPThread(); return -1; }
 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
@@ -438,6 +441,8 @@ int main() {
 
 	glfwDestroyWindow(window);
 	glfwTerminate();
+
+	ShutdownUnityStreamer();
 
 	std::cout << "[Main] Exiting cleanly\n";
 	return 0;

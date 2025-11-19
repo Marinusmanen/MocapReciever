@@ -18,6 +18,7 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include "UDPStreamer.h"
 
 // Simple humanoid hierarchy (19 bones). Adjust offsets to taste.
 struct BoneNode {
@@ -69,6 +70,8 @@ void DrawSkeletonHierarchical() {
 	std::vector<glm::quat> rotations;
 	rotations.reserve(g_skeleton.size());
 	for (const auto& b : g_skeleton) rotations.push_back(b.rotation());
+
+	SendUnityFrame(rotations);
 
 	// Basic camera transform (legacy)
 	glMatrixMode(GL_MODELVIEW);
