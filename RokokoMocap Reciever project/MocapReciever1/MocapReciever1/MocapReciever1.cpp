@@ -190,6 +190,29 @@ static bool TryParseTextBones(const std::string& msg) {
 	return false;
 }
 
+void DrawBoneData()
+{
+	std::lock_guard<std::mutex> lk(g_skeletonMutex);
+	if (!g_hasReceivedData.load()) return;
+	if (g_skeleton.empty()) return;
+
+	ImGui::Begin("Bone Data", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
+
+	ImGui::Text("Received Bones (%zu):", g_skeleton.size());
+	ImGui::Separator();
+
+	for (size_t i = 0; i < g_skeleton.size(); ++i)
+	{
+		const Bone& b = g_skeleton[i];
+		glm::quat q = b.rotation();
+
+		ImGui::Text("%s: w=%.3f x=%.3f y=%.3f z=%.3f",
+			b.name.c_str(), q.w, q.x, q.y, q.z);
+	}
+
+	ImGui::End();
+}
+
 // very small JSON-ish array extractor: picks [a,b,c,d] sequences as quats
 static bool TryParseJsonLite(const std::string& msg) {
 	std::vector<glm::quat> parsed;
@@ -355,17 +378,28 @@ static void CalibrateRestPose() {
 
 // MAIN
 int main() {
-	// start UDP listener in Studio mode by default
+	// --- Start UDP listener in Studio mode ---
 	StartUDPThread(14043, false);
 
+	// --- Start Unity streamer ---
 	InitUnityStreamer("127.0.0.1", 6000);
 
-	if (!glfwInit()) { std::cerr << "[GLFW] init failed\n"; StopUDPThread(); return -1; }
+	// --- GLFW init ---
+	if (!glfwInit()) {
+		std::cerr << "[GLFW] init failed\n";
+		StopUDPThread();
+		return -1;
+	}
 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
 	GLFWwindow* window = glfwCreateWindow(1000, 700, "MarinosMoCapReceiver (MMCR)", nullptr, nullptr);
-	if (!window) { std::cerr << "[GLFW] create window failed\n"; glfwTerminate(); StopUDPThread(); return -1; }
+	if (!window) {
+		std::cerr << "[GLFW] create window failed\n";
+		glfwTerminate();
+		StopUDPThread();
+		return -1;
+	}
 	glfwMakeContextCurrent(window);
 	glfwSwapInterval(1);
 
@@ -373,7 +407,7 @@ int main() {
 	glDepthFunc(GL_LEQUAL);
 	glClearColor(0.1f, 0.12f, 0.14f, 1.0f);
 
-	// ImGui
+	// --- ImGui init ---
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -384,18 +418,42 @@ int main() {
 	TextRenderer textRenderer;
 	textRenderer.SetWaitingMessage(true);
 
+	// --- Main loop ---
 	while (!glfwWindowShouldClose(window)) {
 		glfwPollEvents();
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-		int w, h; glfwGetFramebufferSize(window, &w, &h); if (h == 0) h = 1;
+
+		int w, h;
+		glfwGetFramebufferSize(window, &w, &h);
+		if (h == 0) h = 1;
 		glViewport(0, 0, w, h);
 
-		// (1) Begin ImGui frame
+		// --- Clear buffers ---
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+		// --- Projection ---
+		glMatrixMode(GL_PROJECTION);
+		glLoadIdentity();
+		float aspect = (float)w / (float)h;
+		float fov = 45.0f;
+		float nearp = 0.1f, farp = 100.0f;
+		float top = tanf(glm::radians(fov) * 0.5f) * nearp;
+		float right = top * aspect;
+		glFrustum(-right, right, -top, top, nearp, farp);
+
+		// --- Modelview (camera) ---
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+		glTranslatef(0.0f, -0.3f, -2.5f); // basic camera
+
+		// --- Draw skeleton ---
+		DrawSkeletonHierarchical();
+
+		// --- ImGui frame ---
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		ImGui::NewFrame();
 
-		// (2) UI
+		// --- Status / Controls window ---
 		ImGui::Begin("Status / Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
 		ImGui::Text("Listening port: %u", g_listenPort.load());
 		bool dm = g_directMode.load();
@@ -420,25 +478,24 @@ int main() {
 		ImGui::Text("Mode: %s", g_directMode.load() ? "Direct Suit" : "Studio");
 		ImGui::End();
 
-		// (3) Render ImGui = sluit het frame leeg af
+		// --- Bone data debug window ---
+		DrawBoneData(); // laat alle bone rotations zien
+
+		// --- Render ImGui ---
 		ImGui::Render();
-
-		// (4) Teken skeleton (legacy OpenGL) NA ImGui::Render
-		DrawSkeletonHierarchical();
-
-		// (5) Render ImGui draw data
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
 		glfwSwapBuffers(window);
+
+		// --- Small sleep to reduce CPU usage ---
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
 
+	// --- Cleanup ---
 	StopUDPThread();
-
 	ImGui_ImplOpenGL3_Shutdown();
 	ImGui_ImplGlfw_Shutdown();
 	ImGui::DestroyContext();
-
 	glfwDestroyWindow(window);
 	glfwTerminate();
 
@@ -447,3 +504,4 @@ int main() {
 	std::cout << "[Main] Exiting cleanly\n";
 	return 0;
 }
+
