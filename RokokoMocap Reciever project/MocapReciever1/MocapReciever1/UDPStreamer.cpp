@@ -6,8 +6,8 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-static SOCKET g_udpSock = INVALID_SOCKET;
-static sockaddr_in g_dest{};
+SOCKET g_udpSock = INVALID_SOCKET;
+sockaddr_in g_dest{};
 
 bool InitUnityStreamer(const char* ip, int port)
 {

@@ -324,15 +324,23 @@ static void CalibrateRestPose()
 {
     std::lock_guard<std::mutex> lk(g_skeletonMutex);
     if (g_skeleton.empty()) { std::cout << "[CALIBRATE] No skeleton to calibrate\n"; return; }
+
     g_calibrationOffsets.clear();
     g_calibrationOffsets.resize(g_skeleton.size());
+
     for (size_t i = 0; i < g_skeleton.size(); ++i) {
         glm::quat q = g_skeleton[i].rotation();
         glm::quat inv = glm::inverse(q);
         g_calibrationOffsets[i].setFromQuat(inv);
     }
+
     g_isCalibrated.store(true);
     std::cout << "[CALIBRATE] Rest saved for " << g_skeleton.size() << " bones\n";
+
+    // ---- NIEUW: stuur "CALIBRATE" naar Unity via UDP ----
+    const char* msg = "CALIBRATE";
+    sendto(g_udpSock, msg, (int)strlen(msg), 0, (sockaddr*)&g_dest, sizeof(g_dest));
+    std::cout << "[UDP->Unity] Sent CALIBRATE message\n";
 }
 
 int main()
@@ -405,7 +413,7 @@ int main()
             else StartUDPThread(STUDIO_PORT, false);
         }
 
-        if (ImGui::Button("Calibrate (take current pose as rest)")) CalibrateRestPose();
+        if (ImGui::Button("Calibrate (T-Pose)")) CalibrateRestPose();
         ImGui::SameLine();
         if (ImGui::Button("Clear Calibration")) { g_calibrationOffsets.clear(); g_isCalibrated.store(false); std::cout << "[CALIBRATE] cleared\n"; }
 
