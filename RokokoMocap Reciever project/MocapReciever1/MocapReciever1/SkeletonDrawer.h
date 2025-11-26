@@ -1,5 +1,4 @@
-// SkeletonDrawer.h
 #pragma once
-
-/// Tekent het hiërarchische skeleton. Zorg dat GL-context actief is voordat je deze aanroept.
+// SkeletonDrawer.h
 void DrawSkeletonHierarchical();
+void DrawBoneDataWindow(); // ImGui window with bone dump

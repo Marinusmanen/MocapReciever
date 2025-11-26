@@ -152,6 +152,7 @@
     <ClInclude Include="Header.h" />
     <ClInclude Include="MoCapData.h" />
     <ClInclude Include="SkeletonDrawer.h" />
+    <ClInclude Include="TextRenderer.h" />
     <ClInclude Include="UDPStreamer.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

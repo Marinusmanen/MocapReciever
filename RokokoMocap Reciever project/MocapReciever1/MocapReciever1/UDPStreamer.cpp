@@ -1,52 +1,62 @@
-#pragma once
-#include <vector>
+// UDPStreamer.cpp
+#include "UDPStreamer.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
-
-#include <glm/glm.hpp>
-#include <glm/gtc/quaternion.hpp> 
 #include <iostream>
 
 #pragma comment(lib, "ws2_32.lib")
 
-static SOCKET g_sock = INVALID_SOCKET;
-static sockaddr_in g_unityAddr;
+static SOCKET g_udpSock = INVALID_SOCKET;
+static sockaddr_in g_dest{};
 
-bool InitUnityStreamer(const char* ip, int port) {
-	WSADATA wsa{};
-	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+bool InitUnityStreamer(const char* ip, int port)
+{
+    if (g_udpSock != INVALID_SOCKET) return true;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "[UDP->Unity] WSAStartup failed\n";
+        return false;
+    }
+    g_udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_udpSock == INVALID_SOCKET) {
+        std::cerr << "[UDP->Unity] socket() failed\n";
+        WSACleanup();
+        return false;
+    }
+    memset(&g_dest, 0, sizeof(g_dest));
+    g_dest.sin_family = AF_INET;
+    g_dest.sin_port = htons((unsigned short)port);
+    inet_pton(AF_INET, ip, &g_dest.sin_addr);
 
-	g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-	if (g_sock == INVALID_SOCKET) return false;
-
-	g_unityAddr.sin_family = AF_INET;
-	g_unityAddr.sin_port = htons(port);
-	inet_pton(AF_INET, ip, &g_unityAddr.sin_addr);
-
-	std::cout << "[UDP->Unity] Streaming to " << ip << ":" << port << "\n";
-	return true;
+    std::cout << "[UDP->Unity] Initialized streamer -> " << ip << ":" << port << "\n";
+    return true;
 }
 
-void SendUnityFrame(const std::vector<glm::quat>& rotations) {
-	if (g_sock == INVALID_SOCKET) return;
-	if (rotations.empty()) return;
+void SendUnityFrame(const std::vector<glm::quat>& rotations)
+{
+    if (g_udpSock == INVALID_SOCKET) return;
+    if (rotations.empty()) return;
 
-	struct Q { float w, x, y, z; };
-	Q packet[128];
+    struct Q { float w, x, y, z; };
+    // limit to reasonable count
+    int count = (int)rotations.size();
+    if (count > 128) count = 128;
 
-	int maxBones = (int)rotations.size();
-	for (int i = 0; i < maxBones; i++) {
-		packet[i].w = rotations[i].w;
-		packet[i].x = rotations[i].x;
-		packet[i].y = rotations[i].y;
-		packet[i].z = rotations[i].z;
-	}
-
-	sendto(g_sock, (const char*)packet, maxBones * sizeof(Q), 0,
-		(sockaddr*)&g_unityAddr, sizeof(g_unityAddr));
+    Q packet[128];
+    for (int i = 0; i < count; ++i) {
+        glm::quat q = rotations[i];
+        packet[i].w = q.w;
+        packet[i].x = q.x;
+        packet[i].y = q.y;
+        packet[i].z = q.z;
+    }
+    int bytes = count * sizeof(Q);
+    sendto(g_udpSock, reinterpret_cast<const char*>(packet), bytes, 0, (sockaddr*)&g_dest, sizeof(g_dest));
 }
 
-void ShutdownUnityStreamer() {
-	if (g_sock != INVALID_SOCKET) closesocket(g_sock);
-	WSACleanup();
+void ShutdownUnityStreamer()
+{
+    if (g_udpSock != INVALID_SOCKET) closesocket(g_udpSock);
+    g_udpSock = INVALID_SOCKET;
+    WSACleanup();
 }
