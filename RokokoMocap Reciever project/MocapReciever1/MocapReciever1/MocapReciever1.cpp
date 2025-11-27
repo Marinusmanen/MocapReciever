@@ -2,6 +2,10 @@
 #define WIN32_LEAN_AND_MEAN
 #define GLM_ENABLE_EXPERIMENTAL
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601 // Windows 7 of hoger
+#endif
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -56,7 +60,7 @@ static float g_minSlerpAlpha = 0.02f;
 static clock_ti::time_point g_lastFrameTime = clock_ti::now();
 
 // forward
-static void CommitSkeleton(const std::vector<glm::quat>& quats);
+static void CommitSkeleton(const std::vector<glm::quat>& quats, const std::vector<glm::vec3>& positions);
 static bool TryParseTextBones(const std::string& msg, std::vector<glm::quat>& out);
 static bool TryParseJsonLite(const std::string& msg, std::vector<glm::quat>& out);
 static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::quat>& out);
@@ -158,7 +162,9 @@ static void UDPLoop(unsigned short port)
             }
 
             // COMMIT: smoothing, calibration, mapping -> g_skeleton
-            CommitSkeleton(parsed);
+            std::vector<glm::vec3> positions(parsed.size(), glm::vec3(0.0f)); // tijdelijk alle posities op 0
+            CommitSkeleton(parsed, positions);
+
         }
     }
 
@@ -189,7 +195,7 @@ static void StopUDPThread()
 }
 
 // CommitSkeleton: apply smoothing, calibration offsets, name mapping
-static void CommitSkeleton(const std::vector<glm::quat>& quats)
+static void CommitSkeleton(const std::vector<glm::quat>& quats, const std::vector<glm::vec3>& positions)
 {
     if (quats.empty()) return;
 
@@ -204,42 +210,44 @@ static void CommitSkeleton(const std::vector<glm::quat>& quats)
     // ensure prev quats
     if (g_prevQuats.size() != quats.size()) g_prevQuats = quats;
 
-    // commit into g_skeleton safely
-    std::vector<Bone> out;
-    out.resize(quats.size());
-    for (size_t i = 0; i < quats.size(); ++i) {
+    // lock skeleton for thread safety
+    std::lock_guard<std::mutex> lk(g_skeletonMutex);
+
+    size_t boneCount = std::min<size_t>(19, quats.size()); // only first 19 standard bones
+    if (g_skeleton.size() < boneCount) g_skeleton.resize(boneCount);
+
+    for (size_t i = 0; i < boneCount; ++i)
+    {
+        // smooth rotation
         glm::quat prev = (i < g_prevQuats.size()) ? g_prevQuats[i] : quats[i];
         glm::quat smooth = glm::slerp(prev, quats[i], alpha);
         g_prevQuats[i] = smooth;
 
         glm::quat final = smooth;
-        if (g_isCalibrated.load() && i < g_calibrationOffsets.size()) {
-            final = smooth * g_calibrationOffsets[i].offset;
-            final = glm::normalize(final);
-        }
-
-        // keep name if we already have it in g_skeleton
+        if (g_isCalibrated.load() && i < g_calibrationOffsets.size())
         {
-            std::lock_guard<std::mutex> lk(g_skeletonMutex);
-            if (i < g_skeleton.size() && !g_skeleton[i].name.empty())
-                out[i].name = g_skeleton[i].name;
-            else
-                out[i].name = std::string("bone_") + std::to_string(i);
+            final = glm::normalize(smooth * g_calibrationOffsets[i].offset);
         }
 
-        out[i].rotation = final;
-        out[i].position = glm::vec3(0.0f); // Studio may later fill positions if available
+        // update skeleton
+        g_skeleton[i].rotation = final;
+        if (i < positions.size())
+        {
+            g_skeleton[i].position = positions[i];
+        }
+        else if (g_skeleton[i].position == glm::vec3(0.0f))
+        {
+            // fallback: small offset to avoid zero
+            g_skeleton[i].position = glm::vec3(0.0f, 0.001f, 0.0f);
+        }
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_skeletonMutex);
-        g_skeleton = std::move(out);
-        g_hasReceivedData.store(true);
-    }
+    g_hasReceivedData.store(true);
 
-    // send binary frame to Unity (non-blocking)
+    // send to Unity (non-blocking)
     SendUnityFrame(quats);
 }
+
 
 // Parsers
 // text format: "name;qx,qy,qz,qw|name2;..." (qx,qy,qz,qw floats)

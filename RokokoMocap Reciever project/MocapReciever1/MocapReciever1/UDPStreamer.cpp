@@ -2,7 +2,6 @@
 #include <iostream>
 #include <cstring>
 
-#define _WIN32_WINNT 0x0600
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -28,15 +27,30 @@ void SendUnityFrame(const std::vector<glm::quat>& rotations) {
     if (g_udpSock == INVALID_SOCKET || rotations.empty()) return;
 
     struct Q { float w, x, y, z; };
+
     std::vector<Q> packet(rotations.size());
     for (size_t i = 0; i < rotations.size(); ++i) {
         glm::quat q = rotations[i];
-        packet[i] = { q.w,q.x,q.y,q.z };
+        packet[i].w = q.w;
+        packet[i].x = q.x;
+        packet[i].y = q.y;
+        packet[i].z = q.z;
     }
 
-    sendto(g_udpSock, reinterpret_cast<const char*>(packet.data()),
-        packet.size() * sizeof(Q), 0,
-        (sockaddr*)&g_dest, sizeof(g_dest));
+    int bytes = (int)(packet.size() * sizeof(Q));
+
+    int sent = sendto(
+        g_udpSock,
+        reinterpret_cast<const char*>(packet.data()),
+        bytes,
+        0,
+        (sockaddr*)&g_dest,
+        sizeof(g_dest)
+    );
+
+    if (sent != bytes) {
+        std::cerr << "[UDP->Unity] sendto() incomplete: " << sent << " / " << bytes << "\n";
+    }
 }
 
 void ShutdownUnityStreamer() {
