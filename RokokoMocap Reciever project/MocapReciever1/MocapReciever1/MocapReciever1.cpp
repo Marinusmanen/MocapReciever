@@ -127,7 +127,6 @@ static void UDPLoop(unsigned short port)
             }
             if (bytes <= 0) continue;
 
-            // Debug sender
             char addrStr[INET_ADDRSTRLEN] = { 0 };
             inet_ntop(AF_INET, &sender.sin_addr, addrStr, sizeof(addrStr));
             std::cout << "[UDP] packet from " << addrStr << ":" << ntohs(sender.sin_port) << " bytes=" << bytes << "\n";
@@ -139,15 +138,12 @@ static void UDPLoop(unsigned short port)
             std::string s(buffer.data(), bytes);
 
             if (g_directMode.load()) {
-                // Raw suit: quats only
                 ok = TryParseRawSuitPacket(buffer.data(), bytes, parsedQuats);
                 if (ok) parsedPositions.resize(parsedQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
             }
             else {
-                // Studio mode: try text/json with positions
                 ok = TryParseTextBonesWithPositions(s, parsedQuats, parsedPositions) ||
                     TryParseJsonLiteWithPositions(s, parsedQuats, parsedPositions);
-                // fallback raw
                 if (!ok) {
                     ok = TryParseRawSuitPacket(buffer.data(), bytes, parsedQuats);
                     if (ok) parsedPositions.resize(parsedQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
@@ -161,7 +157,6 @@ static void UDPLoop(unsigned short port)
                 continue;
             }
 
-            // Commit skeleton
             CommitSkeleton(parsedQuats, parsedPositions);
         }
     }
@@ -306,14 +301,13 @@ static bool TryParseJsonLiteWithPositions(const std::string& msg, std::vector<gl
         pos = q + 1;
     }
 
-    // Ensure positions vector matches quats size
     if (outPositions.size() < outQuats.size())
         outPositions.resize(outQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
 
     return !outQuats.empty();
 }
 
-// --- Raw suit parser (quats only) ---
+// --- Raw suit parser ---
 static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::quat>& out)
 {
     const int quatBytes = 16;
@@ -337,6 +331,144 @@ static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::
         else q = glm::normalize(q);
         out.push_back(q);
     }
-    if ((int)out.size() >= 10 || (int)out.size() == 19) return true;
-    return false;
+    return (out.size() >= 10 || out.size() == 19);
+}
+
+static void CalibrateRestPose()
+{
+    std::lock_guard<std::mutex> lk(g_skeletonMutex);
+    if (g_skeleton.empty()) {
+        std::cout << "[CALIBRATE] No skeleton to calibrate\n";
+        return;
+    }
+
+    g_calibrationOffsets.clear();
+    g_calibrationOffsets.resize(g_skeleton.size());
+
+    for (size_t i = 0; i < g_skeleton.size(); ++i) {
+        // final = source * offset  =>  offset = inverse(source)
+        g_calibrationOffsets[i].offset = glm::inverse(g_skeleton[i].rotation);
+    }
+
+    g_isCalibrated.store(true);
+    std::cout << "[CALIBRATE] Saved rest pose for " << g_skeleton.size() << " bones\n";
+
+    // (optioneel) ping Unity zodat je Unity-kant weet dat er een nieuwe kalibratie is
+    if (g_udpSock != INVALID_SOCKET) {
+        const char* msg = "CALIBRATE";
+        sendto(g_udpSock, msg, (int)strlen(msg), 0, (sockaddr*)&g_dest, sizeof(g_dest));
+        std::cout << "[UDP->Unity] Sent CALIBRATE\n";
+    }
+}
+
+// --- MAIN ENTRYPOINT ---
+int main()
+{
+    // Start UDP in Studio mode
+    StartUDPThread(STUDIO_PORT, false);
+
+    // Unity streamer
+    InitUnityStreamer("127.0.0.1", 6000);
+
+    // --- Init GLFW ---
+    if (!glfwInit()) {
+        std::cerr << "GLFW init failed\n";
+        return -1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+
+    GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCap Receiver", nullptr, nullptr);
+    if (!window) {
+        std::cerr << "Window create failed\n";
+        return -1;
+    }
+
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+
+    glEnable(GL_DEPTH_TEST);
+
+    // --- Init ImGui ---
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 130");
+
+    // --- Main Loop ---
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        // Projection
+        int w, h;
+        glfwGetFramebufferSize(window, &w, &h);
+        glViewport(0, 0, w, h);
+
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+
+        float aspect = (float)w / (float)h;
+        float fov = 45.0f;
+        float np = 0.1f, fp = 100.f;
+
+        float top = tan(glm::radians(fov * 0.5f)) * np;
+        float right = top * aspect;
+
+        glFrustum(-right, right, -top, top, np, fp);
+
+        // Draw skeleton
+        DrawSkeletonHierarchical();
+
+        // --- IMGUI ---
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        ImGui::Begin("MoCap Controls");
+
+        ImGui::Text("Port: %u", g_listenPort.load());
+        bool mode = g_directMode.load();
+        if (ImGui::Checkbox("Raw Suit Mode", &mode)) {
+            StopUDPThread();
+            StartUDPThread(mode ? RAW_PORT : STUDIO_PORT, mode);
+        }
+
+        if (ImGui::Button("Restart Receiver")) {
+            StopUDPThread();
+            StartUDPThread(g_directMode.load() ? RAW_PORT : STUDIO_PORT,
+                g_directMode.load());
+        }
+
+        if (ImGui::Button("Calibrate")) {
+            CalibrateRestPose();
+        }
+
+        ImGui::SliderFloat("Smoothing", &g_smoothingTau, 0.005f, 0.5f);
+
+        ImGui::End();
+
+        DrawBoneDataWindow();
+
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        glfwSwapBuffers(window);
+    }
+
+    // Shutdown
+    StopUDPThread();
+    ShutdownUnityStreamer();
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+
+    glfwDestroyWindow(window);
+    glfwTerminate();
+
+    return 0;
 }
