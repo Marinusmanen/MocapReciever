@@ -41,11 +41,11 @@
 
 using clock_ti = std::chrono::high_resolution_clock;
 
-// default ports
+// --- Default ports ---
 static const unsigned short RAW_PORT = 5000;
 static const unsigned short STUDIO_PORT = 14043;
 
-// udp/thread control
+// --- UDP / thread control ---
 static std::atomic<bool> g_running{ false };
 static std::atomic<bool> g_directMode{ false }; // true -> raw suit (5000); false -> studio (14043)
 static std::atomic<unsigned short> g_listenPort{ STUDIO_PORT };
@@ -53,19 +53,19 @@ static std::atomic<unsigned short> g_listenPort{ STUDIO_PORT };
 static SOCKET g_recvSocket = INVALID_SOCKET;
 static std::thread g_udpThread;
 
-// smoothing state
+// --- Smoothing state ---
 static std::vector<glm::quat> g_prevQuats;
 static float g_smoothingTau = 0.08f;
 static float g_minSlerpAlpha = 0.02f;
 static clock_ti::time_point g_lastFrameTime = clock_ti::now();
 
-// forward
+// --- Forward declarations ---
 static void CommitSkeleton(const std::vector<glm::quat>& quats, const std::vector<glm::vec3>& positions);
-static bool TryParseTextBones(const std::string& msg, std::vector<glm::quat>& out);
-static bool TryParseJsonLite(const std::string& msg, std::vector<glm::quat>& out);
+static bool TryParseTextBonesWithPositions(const std::string& msg, std::vector<glm::quat>& outQuats, std::vector<glm::vec3>& outPositions);
+static bool TryParseJsonLiteWithPositions(const std::string& msg, std::vector<glm::quat>& outQuats, std::vector<glm::vec3>& outPositions);
 static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::quat>& out);
 
-// UDP loop
+// --- UDP loop ---
 static void UDPLoop(unsigned short port)
 {
     WSADATA wsa;
@@ -81,7 +81,6 @@ static void UDPLoop(unsigned short port)
         return;
     }
 
-    // reuse address for quick restart
     int opt = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
@@ -128,43 +127,42 @@ static void UDPLoop(unsigned short port)
             }
             if (bytes <= 0) continue;
 
-            // debug sender
+            // Debug sender
             char addrStr[INET_ADDRSTRLEN] = { 0 };
             inet_ntop(AF_INET, &sender.sin_addr, addrStr, sizeof(addrStr));
             std::cout << "[UDP] packet from " << addrStr << ":" << ntohs(sender.sin_port) << " bytes=" << bytes << "\n";
 
-            std::vector<glm::quat> parsed;
+            std::vector<glm::quat> parsedQuats;
+            std::vector<glm::vec3> parsedPositions;
             bool ok = false;
 
+            std::string s(buffer.data(), bytes);
+
             if (g_directMode.load()) {
-                // try raw binary first (suit)
-                ok = TryParseRawSuitPacket(buffer.data(), bytes, parsed);
-                // still allow text/json fallback
-                if (!ok) {
-                    std::string s(buffer.data(), bytes);
-                    ok = TryParseTextBones(s, parsed) || TryParseJsonLite(s, parsed);
-                }
+                // Raw suit: quats only
+                ok = TryParseRawSuitPacket(buffer.data(), bytes, parsedQuats);
+                if (ok) parsedPositions.resize(parsedQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
             }
             else {
-                // studio/text/json first
-                std::string s(buffer.data(), bytes);
-                ok = TryParseTextBones(s, parsed) || TryParseJsonLite(s, parsed);
-                // fallback to raw
-                if (!ok) ok = TryParseRawSuitPacket(buffer.data(), bytes, parsed);
+                // Studio mode: try text/json with positions
+                ok = TryParseTextBonesWithPositions(s, parsedQuats, parsedPositions) ||
+                    TryParseJsonLiteWithPositions(s, parsedQuats, parsedPositions);
+                // fallback raw
+                if (!ok) {
+                    ok = TryParseRawSuitPacket(buffer.data(), bytes, parsedQuats);
+                    if (ok) parsedPositions.resize(parsedQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
+                }
             }
 
             if (!ok) {
-                // safe preview
                 std::string preview(buffer.data(), std::min<size_t>(bytes, 120));
                 for (char& c : preview) if ((unsigned char)c < 32) c = '.';
                 std::cout << "[UDP] Unrecognized payload preview: \"" << preview << "\"\n";
                 continue;
             }
 
-            // COMMIT: smoothing, calibration, mapping -> g_skeleton
-            std::vector<glm::vec3> positions(parsed.size(), glm::vec3(0.0f)); // tijdelijk alle posities op 0
-            CommitSkeleton(parsed, positions);
-
+            // Commit skeleton
+            CommitSkeleton(parsedQuats, parsedPositions);
         }
     }
 
@@ -174,6 +172,7 @@ static void UDPLoop(unsigned short port)
     std::cout << "[UDP] UDP thread finished\n";
 }
 
+// --- UDP thread control ---
 static void StartUDPThread(unsigned short port, bool directMode)
 {
     if (g_running.load()) return;
@@ -194,12 +193,11 @@ static void StopUDPThread()
     if (g_udpThread.joinable()) g_udpThread.join();
 }
 
-// CommitSkeleton: apply smoothing, calibration offsets, name mapping
+// --- CommitSkeleton ---
 static void CommitSkeleton(const std::vector<glm::quat>& quats, const std::vector<glm::vec3>& positions)
 {
     if (quats.empty()) return;
 
-    // compute per-frame alpha
     auto now = clock_ti::now();
     std::chrono::duration<float> dt = now - g_lastFrameTime;
     float delta = std::max(1e-4f, dt.count());
@@ -207,78 +205,86 @@ static void CommitSkeleton(const std::vector<glm::quat>& quats, const std::vecto
     float alpha = 1.0f - std::exp(-delta / g_smoothingTau);
     alpha = std::max(alpha, g_minSlerpAlpha);
 
-    // ensure prev quats
     if (g_prevQuats.size() != quats.size()) g_prevQuats = quats;
 
-    // lock skeleton for thread safety
     std::lock_guard<std::mutex> lk(g_skeletonMutex);
 
-    size_t boneCount = std::min<size_t>(19, quats.size()); // only first 19 standard bones
+    size_t boneCount = std::min<size_t>(19, quats.size());
     if (g_skeleton.size() < boneCount) g_skeleton.resize(boneCount);
 
-    for (size_t i = 0; i < boneCount; ++i)
-    {
-        // smooth rotation
+    for (size_t i = 0; i < boneCount; ++i) {
         glm::quat prev = (i < g_prevQuats.size()) ? g_prevQuats[i] : quats[i];
         glm::quat smooth = glm::slerp(prev, quats[i], alpha);
         g_prevQuats[i] = smooth;
 
         glm::quat final = smooth;
         if (g_isCalibrated.load() && i < g_calibrationOffsets.size())
-        {
             final = glm::normalize(smooth * g_calibrationOffsets[i].offset);
-        }
 
-        // update skeleton
         g_skeleton[i].rotation = final;
         if (i < positions.size())
-        {
             g_skeleton[i].position = positions[i];
-        }
         else if (g_skeleton[i].position == glm::vec3(0.0f))
-        {
-            // fallback: small offset to avoid zero
             g_skeleton[i].position = glm::vec3(0.0f, 0.001f, 0.0f);
-        }
     }
 
     g_hasReceivedData.store(true);
-
-    // send to Unity (non-blocking)
     SendUnityFrame(quats);
 }
 
-
-// Parsers
-// text format: "name;qx,qy,qz,qw|name2;..." (qx,qy,qz,qw floats)
-static bool TryParseTextBones(const std::string& msg, std::vector<glm::quat>& out)
+// --- Text parser with positions ---
+static bool TryParseTextBonesWithPositions(const std::string& msg, std::vector<glm::quat>& outQuats, std::vector<glm::vec3>& outPositions)
 {
     if (msg.find(';') == std::string::npos) return false;
-    out.clear();
+    outQuats.clear(); outPositions.clear();
+
     size_t start = 0;
     while (start < msg.size()) {
         size_t sep = msg.find('|', start);
         std::string token = (sep == std::string::npos) ? msg.substr(start) : msg.substr(start, sep - start);
         start = (sep == std::string::npos) ? msg.size() : sep + 1;
         if (token.empty()) continue;
+
         size_t semi = token.find(';');
         if (semi == std::string::npos) continue;
-        std::string qstr = token.substr(semi + 1);
-        std::replace(qstr.begin(), qstr.end(), ',', ' ');
-        std::istringstream iss(qstr);
-        float qx, qy, qz, qw;
-        if (!(iss >> qx >> qy >> qz >> qw)) continue;
-        glm::quat q = glm::normalize(glm::quat(qw, qx, qy, qz));
-        out.push_back(q);
+
+        std::string rest = token.substr(semi + 1);
+        glm::quat q(1, 0, 0, 0);
+        glm::vec3 p(0.0f);
+
+        size_t qpos = rest.find("q=");
+        size_t ppos = rest.find("p=");
+
+        if (qpos != std::string::npos) {
+            size_t end = (ppos != std::string::npos) ? ppos : rest.size();
+            std::string qvals = rest.substr(qpos + 2, end - (qpos + 2));
+            std::replace(qvals.begin(), qvals.end(), ',', ' ');
+            std::istringstream qiss(qvals);
+            float x, y, z, w;
+            if (qiss >> x >> y >> z >> w) q = glm::normalize(glm::quat(w, x, y, z));
+        }
+
+        if (ppos != std::string::npos) {
+            std::string pvals = rest.substr(ppos + 2);
+            std::replace(pvals.begin(), pvals.end(), ',', ' ');
+            std::istringstream piss(pvals);
+            float x, y, z;
+            if (piss >> x >> y >> z) p = glm::vec3(x, y, z);
+        }
+
+        outQuats.push_back(q);
+        outPositions.push_back(p);
     }
-    return !out.empty();
+
+    return !outQuats.empty();
 }
 
-// tiny JSON-like float array extractor: finds [...] sequences and groups floats in 4s -> qx,qy,qz,qw
-static bool TryParseJsonLite(const std::string& msg, std::vector<glm::quat>& out)
+// --- JSON-lite parser with positions ---
+static bool TryParseJsonLiteWithPositions(const std::string& msg, std::vector<glm::quat>& outQuats, std::vector<glm::vec3>& outPositions)
 {
-    out.clear();
+    outQuats.clear(); outPositions.clear();
     size_t pos = 0;
+
     while (true) {
         size_t p = msg.find('[', pos);
         if (p == std::string::npos) break;
@@ -288,30 +294,35 @@ static bool TryParseJsonLite(const std::string& msg, std::vector<glm::quat>& out
         std::istringstream iss(inner);
         std::vector<float> nums;
         float v;
-        while (iss >> v) {
-            nums.push_back(v);
-            if (iss.peek() == ',') iss.get();
+        while (iss >> v) { nums.push_back(v); if (iss.peek() == ',') iss.get(); }
+
+        if (nums.size() == 3) { // position
+            outPositions.emplace_back(nums[0], nums[1], nums[2]);
         }
-        if (nums.size() >= 4) {
-            for (size_t i = 0; i + 3 < nums.size(); i += 4) {
-                glm::quat qn = glm::normalize(glm::quat(nums[i + 3], nums[i], nums[i + 1], nums[i + 2]));
-                out.push_back(qn);
-            }
+        else if (nums.size() == 4) { // quat
+            outQuats.push_back(glm::normalize(glm::quat(nums[3], nums[0], nums[1], nums[2])));
         }
+
         pos = q + 1;
     }
-    return !out.empty();
+
+    // Ensure positions vector matches quats size
+    if (outPositions.size() < outQuats.size())
+        outPositions.resize(outQuats.size(), glm::vec3(0.0f, 0.001f, 0.0f));
+
+    return !outQuats.empty();
 }
 
-// raw binary suit: sequence of float qx,qy,qz,qw
+// --- Raw suit parser (quats only) ---
 static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::quat>& out)
 {
     const int quatBytes = 16;
     if (bytes < quatBytes) return false;
     int possible = bytes / quatBytes;
-    if (possible < 3) return false; // too few: likely not suit packet
+    if (possible < 3) return false;
     out.clear();
     out.reserve(possible);
+
     for (int i = 0; i < possible; ++i) {
         int off = i * quatBytes;
         float qx, qy, qz, qw;
@@ -326,137 +337,6 @@ static bool TryParseRawSuitPacket(const char* data, int bytes, std::vector<glm::
         else q = glm::normalize(q);
         out.push_back(q);
     }
-    if (out.empty()) return false;
-    // heuristics: accept if many quats (suit) or common suit counts (e.g. 19)
     if ((int)out.size() >= 10 || (int)out.size() == 19) return true;
     return false;
-}
-
-// Calibrate rest pose: store inverse current rotation per bone (so final = source * offset -> identity)
-static void CalibrateRestPose()
-{
-    std::lock_guard<std::mutex> lk(g_skeletonMutex);
-    if (g_skeleton.empty()) {
-        std::cout << "[CALIBRATE] No skeleton to calibrate\n";
-        return;
-    }
-
-    g_calibrationOffsets.clear();
-    g_calibrationOffsets.resize(g_skeleton.size());
-    for (size_t i = 0; i < g_skeleton.size(); ++i) {
-        glm::quat q = g_skeleton[i].rotation;
-        glm::quat inv = glm::inverse(q);
-        g_calibrationOffsets[i].offset = inv;
-    }
-    g_isCalibrated.store(true);
-    std::cout << "[CALIBRATE] Rest saved for " << g_skeleton.size() << " bones\n";
-
-    // Notify Unity (simple ASCII packet)
-    if (g_udpSock != INVALID_SOCKET) {
-        const char* msg = "CALIBRATE";
-        sendto(g_udpSock, msg, (int)strlen(msg), 0, (sockaddr*)&g_dest, sizeof(g_dest));
-        std::cout << "[UDP->Unity] Sent CALIBRATE message\n";
-    }
-}
-
-int main()
-{
-    // start in studio mode by default
-    StartUDPThread(STUDIO_PORT, false);
-
-    // init unity streamer (non-blocking send)
-    InitUnityStreamer("127.0.0.1", 6000);
-
-    // init GLFW + ImGui
-    if (!glfwInit()) { std::cerr << "[GLFW] init failed\n"; StopUDPThread(); return -1; }
-
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-    GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCapReceiver", nullptr, nullptr);
-    if (!window) { std::cerr << "[GLFW] create window failed\n"; glfwTerminate(); StopUDPThread(); return -1; }
-
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
-
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    glClearColor(0.1f, 0.12f, 0.14f, 1.0f);
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO(); (void)io;
-    ImGui::StyleColorsDark();
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
-    ImGui_ImplOpenGL3_Init("#version 130");
-
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        int w, h; glfwGetFramebufferSize(window, &w, &h); if (h == 0) h = 1;
-        glViewport(0, 0, w, h);
-
-        // projection
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        float aspect = (float)w / (float)h;
-        float fov = 45.0f;
-        float nearp = 0.1f, farp = 100.f;
-        float top = tanf(glm::radians(fov) * 0.5f) * nearp;
-        float right = top * aspect;
-        glFrustum(-right, right, -top, top, nearp, farp);
-
-        // Draw skeleton (legacy GL)
-        DrawSkeletonHierarchical();
-
-        // ImGui UI
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
-
-        ImGui::Begin("Status / Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Text("Listening port: %u", g_listenPort.load());
-        bool dm = g_directMode.load();
-        if (ImGui::Checkbox("Direct suit mode (raw UDP 5000)", &dm)) {
-            StopUDPThread();
-            if (dm) StartUDPThread(RAW_PORT, true);
-            else StartUDPThread(STUDIO_PORT, false);
-        }
-        if (ImGui::Button("Restart UDP Listener")) {
-            StopUDPThread();
-            if (g_directMode.load()) StartUDPThread(RAW_PORT, true);
-            else StartUDPThread(STUDIO_PORT, false);
-        }
-        if (ImGui::Button("Calibrate (T-Pose)")) CalibrateRestPose();
-        ImGui::SameLine();
-        if (ImGui::Button("Clear Calibration")) { g_calibrationOffsets.clear(); g_isCalibrated.store(false); std::cout << "[CALIBRATE] cleared\n"; }
-
-        ImGui::SliderFloat("Smoothing Tau (s)", &g_smoothingTau, 0.005f, 0.5f, "%.3f");
-        ImGui::Text("Has received data: %s", g_hasReceivedData.load() ? "YES" : "NO");
-        ImGui::Text("Mode: %s", g_directMode.load() ? "Raw Suit" : "Studio");
-        ImGui::End();
-
-        // bone data window
-        DrawBoneDataWindow();
-
-        // render imgui
-        ImGui::Render();
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-
-        glfwSwapBuffers(window);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-
-    StopUDPThread();
-
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
-
-    glfwDestroyWindow(window);
-    glfwTerminate();
-
-    ShutdownUnityStreamer();
-    std::cout << "[Main] Exiting cleanly\n";
-    return 0;
 }

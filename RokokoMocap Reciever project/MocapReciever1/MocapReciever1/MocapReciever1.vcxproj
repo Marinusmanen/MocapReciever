@@ -103,6 +103,7 @@
       <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <AdditionalIncludeDirectories>D:\GLU\Eigen Projecten\C++\Assets\GLM\glm-master\glm-master;D:\GLU\Eigen Projecten\C++\Assets\GLFW\glfw-3.4.bin.WIN64\glfw-3.4.bin.WIN64\include;D:\GLU\Eigen Projecten\C++\Assets\IMGUI\imgui-master\imgui-master\backends;D:\GLU\Eigen Projecten\C++\Assets\IMGUI\imgui-master\imgui-master;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
