@@ -1,4 +1,4 @@
-// MocapReceiver.cpp - Studio (OSC/Text/JSON) + RAW (binary) met directe toepassing van rotaties + posities
+// MocapReceiver.cpp - Studio (JSON/OSC/Text) + RAW (binary) met directe toepassing van rotaties + posities
 #define WIN32_LEAN_AND_MEAN
 #define GLM_ENABLE_EXPERIMENTAL
 
@@ -47,11 +47,11 @@ using clock_ti = std::chrono::high_resolution_clock;
 
 // Poorten
 static const unsigned short RAW_PORT = 5000;
-static const unsigned short STUDIO_PORT = 14043;
+static const unsigned short STUDIO_PORT = 14043; // of de port die je in Studio kiest
 
 // Thread/UDP
 static std::atomic<bool>           g_running{ false };
-static std::atomic<bool>           g_directMode{ false }; // false = Studio (14043), true = RAW (5000)
+static std::atomic<bool>           g_directMode{ false }; // false = Studio (JSON/OSC), true = RAW (5000)
 static std::atomic<unsigned short> g_listenPort{ STUDIO_PORT };
 static SOCKET      g_recvSocket = INVALID_SOCKET;
 static std::thread g_udpThread;
@@ -101,7 +101,7 @@ static inline float be32f(const unsigned char* p) {
 }
 static inline size_t osc_pad4(size_t n) { return (n + 3u) & ~3u; }
 
-// 20-bone mapping heuristics (indices 0..BONE_COUNT-1)
+// ---------------- Bone name = index mapping (20 bones) ----------------
 static int MapBoneNameToIndex(const std::string& addrLower) {
     auto has = [&](const char* s) { return addrLower.find(s) != std::string::npos; };
     bool left = has("left") || has("/l/") || has("/l") || has(" l_");
@@ -145,7 +145,7 @@ static int MapBoneNameToIndex(const std::string& addrLower) {
         if (right) return 18;
     }
 
-    // feet (nu links & rechts apart)
+    // feet
     if (has("foot")) {
         if (left)  return 16; // left_foot
         if (right) return 19; // right_foot
@@ -166,9 +166,15 @@ static void CommitSkeleton(const std::vector<glm::quat>& quats,
 
 static bool TryParseStudio_TextQP(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos);
 static bool TryParseStudio_JsonLite(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos);
+static bool TryParseStudio_JsonRokoko(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos);
 static bool TryParseRawQuats(const char* data, int bytes, std::vector<glm::quat>& outQ);
 
-// OSC parser
+static bool TryParseOSC(const char* data, int bytes,
+    std::vector<glm::quat>& outQ,
+    std::vector<glm::vec3>& outP,
+    bool& outHasPos);
+
+// ---------------- OSC parser ----------------
 static bool TryParseOSC(const char* data, int bytes,
     std::vector<glm::quat>& outQ,
     std::vector<glm::vec3>& outP,
@@ -283,6 +289,290 @@ static bool TryParseOSC(const char* data, int bytes,
         return ok && !outQ.empty();
     }
     return false;
+}
+
+// ---------------- JSON (Rokoko Studio Format) parser ----------------
+// Verwacht ongeveer:
+// {
+//   "character": { "bones":[
+//       {"name":"Hips","position":{"x":..,"y":..,"z":..},"rotation":{"x":..,"y":..,"z":..,"w":..}},
+//       ...
+//   ]}
+// }
+static bool TryParseStudio_JsonRokoko(const std::string& msg,
+    std::vector<glm::quat>& outQ,
+    std::vector<glm::vec3>& outP,
+    bool& outHasPos)
+{
+    outQ.assign(BONE_COUNT, glm::quat(1, 0, 0, 0));
+    outP.assign(BONE_COUNT, glm::vec3(0.0f, 0.001f, 0.0f));
+    outHasPos = false;
+
+    auto grab_object_xyz = [](const std::string& s, const std::string& key, size_t from,
+        glm::vec3& out, bool& present)->size_t
+        {
+            present = false;
+            out = glm::vec3(0);
+            size_t k = find_ci(s, key, from);
+            if (k == std::string::npos) return std::string::npos;
+            size_t lb = s.find('{', k);
+            size_t rb = (lb == std::string::npos ? std::string::npos : s.find('}', lb + 1));
+            if (lb == std::string::npos || rb == std::string::npos) return std::string::npos;
+            std::string obj = s.substr(lb + 1, rb - lb - 1);
+
+            auto get_val = [&](const char* kk, float& outf)->bool {
+                size_t p = find_ci(obj, kk);
+                if (p == std::string::npos) return false;
+                size_t colon = obj.find(':', p);
+                if (colon == std::string::npos) return false;
+                std::string tail = obj.substr(colon + 1);
+                for (char& c : tail) if (c == ',' || c == '}') c = ' ';
+                std::istringstream iss(tail);
+                if (iss >> outf) return true;
+                return false;
+                };
+
+            float x = 0, y = 0, z = 0;
+            bool okx = get_val("\"x\"", x);
+            bool oky = get_val("\"y\"", y);
+            bool okz = get_val("\"z\"", z);
+            if (okx && oky && okz) { out = glm::vec3(x, y, z); present = true; }
+            return rb + 1;
+        };
+
+    auto grab_object_xyzw = [](const std::string& s, const std::string& key, size_t from,
+        glm::quat& q, bool& present)->size_t
+        {
+            present = false;
+            q = glm::quat(1, 0, 0, 0);
+            size_t k = find_ci(s, key, from);
+            if (k == std::string::npos) return std::string::npos;
+            size_t lb = s.find('{', k);
+            size_t rb = (lb == std::string::npos ? std::string::npos : s.find('}', lb + 1));
+            if (lb == std::string::npos || rb == std::string::npos) return std::string::npos;
+            std::string obj = s.substr(lb + 1, rb - lb - 1);
+
+            auto get_val = [&](const char* kk, float& out)->bool {
+                size_t p = find_ci(obj, kk);
+                if (p == std::string::npos) return false;
+                size_t colon = obj.find(':', p);
+                if (colon == std::string::npos) return false;
+                std::string tail = obj.substr(colon + 1);
+                for (char& c : tail) if (c == ',' || c == '}') c = ' ';
+                std::istringstream iss(tail);
+                if (iss >> out) return true;
+                return false;
+                };
+
+            float x = 0, y = 0, z = 0, w = 1;
+            bool okx = get_val("\"x\"", x);
+            bool oky = get_val("\"y\"", y);
+            bool okz = get_val("\"z\"", z);
+            bool odw = get_val("\"w\"", w);
+            if (okx && oky && okz && odw) { q = glm::normalize(glm::quat(w, x, y, z)); present = true; }
+            return rb + 1;
+        };
+
+    bool anyRot = false;
+    size_t pos = 0;
+
+    while (true) {
+        // Zoek naar "name":"BoneName"
+        size_t namePos = find_ci(msg, "\"name\"", pos);
+        if (namePos == std::string::npos) break;
+
+        size_t firstQuote = msg.find('"', namePos + 6);
+        if (firstQuote == std::string::npos) break;
+        size_t secondQuote = msg.find('"', firstQuote + 1);
+        if (secondQuote == std::string::npos) break;
+
+        std::string boneName = msg.substr(firstQuote + 1, secondQuote - firstQuote - 1);
+        std::string boneLower = tolower_str(boneName);
+        int bi = MapBoneNameToIndex(boneLower);
+        pos = secondQuote + 1;
+
+        if (bi < 0 || bi >= BONE_COUNT) {
+            continue; // onbekende bone
+        }
+
+        // Beperk segment tot ongeveer deze bone-entry
+        size_t segStart = namePos;
+        size_t segEnd = msg.find("}", segStart);
+        if (segEnd == std::string::npos) segEnd = msg.size();
+        std::string seg = msg.substr(segStart, segEnd - segStart + 1);
+
+        glm::quat q; bool hasQ = false;
+        glm::vec3 p; bool hasP = false;
+
+        grab_object_xyzw(seg, "\"rotation\"", 0, q, hasQ);
+        grab_object_xyz(seg, "\"position\"", 0, p, hasP);
+
+        if (hasQ) {
+            outQ[bi] = q;
+            anyRot = true;
+        }
+        if (hasP) {
+            outP[bi] = p;
+            outHasPos = true;
+        }
+    }
+
+    return anyRot;
+}
+
+// ---------------- Text / JSON-lite fallback parsers (jouw oude code, licht aangepast) ----------------
+// Tekst: "Bone; q=qx,qy,qz,qw; pos=px,py,pz | Bone2; position=...; quat=..."
+static bool TryParseStudio_TextQP(const std::string& msg,
+    std::vector<glm::quat>& outQ,
+    std::vector<glm::vec3>& outP,
+    bool& outHasPos)
+{
+    if (find_ci(msg, "q=") == std::string::npos && find_ci(msg, "quat=") == std::string::npos)
+        return false;
+
+    outQ.clear();
+    outP.clear();
+    outHasPos = false;
+
+    size_t start = 0;
+    while (start < msg.size()) {
+        size_t sep = msg.find('|', start);
+        std::string token = (sep == std::string::npos) ? msg.substr(start) : msg.substr(start, sep - start);
+        start = (sep == std::string::npos) ? msg.size() : sep + 1;
+        if (token.empty()) continue;
+
+        size_t semi = token.find(';');
+        std::string rest = (semi == std::string::npos) ? token : token.substr(semi + 1);
+
+        for (char& c : rest) { if (c == '(' || c == ')' || c == ';') c = ' '; }
+
+        glm::quat q(1, 0, 0, 0);
+        glm::vec3 p(0.0f);
+
+        auto parseVec = [](const std::string& s)->glm::vec4 {
+            std::istringstream iss(s);
+            float a = 0, b = 0, c = 0, d = 0;
+            iss >> a >> b >> c >> d;
+            return glm::vec4(a, b, c, d);
+            };
+
+        {
+            size_t qpos = find_ci(rest, "q=");
+            if (qpos == std::string::npos) qpos = find_ci(rest, "quat=");
+            if (qpos != std::string::npos) {
+                size_t eq = rest.find('=', qpos);
+                size_t end = rest.find_first_of("|", (eq == std::string::npos ? qpos + 2 : eq + 1));
+                std::string vals = rest.substr((eq == std::string::npos ? qpos + 2 : eq + 1),
+                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? qpos + 2 : eq + 1));
+                std::replace(vals.begin(), vals.end(), ',', ' ');
+                glm::vec4 v = parseVec(vals);
+                q = glm::normalize(glm::quat(v.w, v.x, v.y, v.z));
+            }
+        }
+        {
+            size_t ppos = find_ci(rest, "position=");
+            std::string key = "position=";
+            if (ppos == std::string::npos) { ppos = find_ci(rest, "pos="); key = "pos="; }
+            if (ppos == std::string::npos) { ppos = find_ci(rest, "p=");   key = "p="; }
+            if (ppos != std::string::npos) {
+                size_t eq = rest.find('=', ppos);
+                size_t end = rest.find_first_of("|", (eq == std::string::npos ? ppos + key.size() : eq + 1));
+                std::string vals = rest.substr((eq == std::string::npos ? ppos + key.size() : eq + 1),
+                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? ppos + key.size() : eq + 1));
+                std::replace(vals.begin(), vals.end(), ',', ' ');
+                std::istringstream iss(vals);
+                float x = 0, y = 0, z = 0;
+                if (iss >> x >> y >> z) { p = glm::vec3(x, y, z); outHasPos = true; }
+            }
+        }
+
+        outQ.push_back(q);
+        outP.push_back(p);
+    }
+    return !outQ.empty();
+}
+
+static bool TryParseStudio_JsonLite(const std::string& msg,
+    std::vector<glm::quat>& outQ,
+    std::vector<glm::vec3>& outP,
+    bool& outHasPos)
+{
+    outQ.clear();
+    outP.clear();
+    outHasPos = false;
+
+    auto grab_array_after_key = [](const std::string& s, const std::string& key, size_t from, std::vector<float>& out) -> size_t {
+        out.clear();
+        size_t k = find_ci(s, key, from);
+        if (k == std::string::npos) return std::string::npos;
+        size_t l = s.find('[', k);
+        if (l == std::string::npos) return std::string::npos;
+        size_t r = s.find(']', l + 1);
+        if (r == std::string::npos) return std::string::npos;
+        std::string inner = s.substr(l + 1, r - l - 1);
+        std::replace(inner.begin(), inner.end(), ',', ' ');
+        std::istringstream iss(inner);
+        float v;
+        while (iss >> v) out.push_back(v);
+        return r + 1;
+        };
+
+    // Losse blokken [x,y,z,w] en [x,y,z]
+    {
+        size_t p = 0;
+        std::vector<float> nums;
+        bool any = false;
+        while (true) {
+            size_t l = msg.find('[', p);
+            if (l == std::string::npos) break;
+            size_t r = msg.find(']', l + 1);
+            if (r == std::string::npos) break;
+            std::string inner = msg.substr(l + 1, r - l - 1);
+            std::replace(inner.begin(), inner.end(), ',', ' ');
+            nums.clear();
+            std::istringstream iss(inner);
+            float v;
+            while (iss >> v) nums.push_back(v);
+            if (nums.size() == 4) outQ.emplace_back(glm::normalize(glm::quat(nums[3], nums[0], nums[1], nums[2])));
+            else if (nums.size() == 3) {
+                outP.emplace_back(nums[0], nums[1], nums[2]);
+                outHasPos = true;
+            }
+            any = true;
+            p = r + 1;
+        }
+        if (any) {
+            if (outP.size() < outQ.size()) outP.resize(outQ.size(), glm::vec3(0, 0.001f, 0));
+            return !outQ.empty();
+        }
+    }
+
+    return false;
+}
+
+// RAW: float stream qx,qy,qz,qw
+static bool TryParseRawQuats(const char* data, int bytes, std::vector<glm::quat>& outQ)
+{
+    const int step = 16;
+    if (bytes < step) return false;
+    int n = bytes / step;
+    if (n < 3) return false;
+
+    outQ.clear();
+    outQ.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        float x, y, z, w;
+        std::memcpy(&x, data + i * step + 0, sizeof(float));
+        std::memcpy(&y, data + i * step + 4, sizeof(float));
+        std::memcpy(&z, data + i * step + 8, sizeof(float));
+        std::memcpy(&w, data + i * step + 12, sizeof(float));
+        glm::quat q = glm::quat(w, x, y, z);
+        float l2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+        if (l2 < 1e-6f) q = glm::quat(1, 0, 0, 0);
+        else q = glm::normalize(q);
+        outQ.push_back(q);
+    }
+    return true;
 }
 
 // ---------------- Calibrate ----------------
@@ -423,17 +713,28 @@ static void UDPLoop(unsigned short port)
                 }
             }
             else {
-                // 1) OSC eerst
-                ok = TryParseOSC(buffer.data(), bytes, quats, poss, hasPos);
+                std::string s(buffer.data(), bytes);
+
+                // 1) JSON-first: Rokoko Studio Format
+                ok = TryParseStudio_JsonRokoko(s, quats, poss, hasPos);
                 studioParsed = ok;
                 if (ok && hasPos) {
                     std::lock_guard<std::mutex> lk(g_lastPacketMtx);
                     g_lastPacketHadPos = true;
                 }
 
-                // 2) Tekst / q= / pos=
+                // 2) OSC fallback
                 if (!ok) {
-                    std::string s(buffer.data(), bytes);
+                    ok = TryParseOSC(buffer.data(), bytes, quats, poss, hasPos);
+                    studioParsed = ok;
+                    if (ok && hasPos) {
+                        std::lock_guard<std::mutex> lk(g_lastPacketMtx);
+                        g_lastPacketHadPos = true;
+                    }
+                }
+
+                // 3) Text fallback
+                if (!ok) {
                     ok = TryParseStudio_TextQP(s, quats, poss, hasPos);
                     studioParsed = ok;
                     if (ok && hasPos) {
@@ -441,9 +742,9 @@ static void UDPLoop(unsigned short port)
                         g_lastPacketHadPos = true;
                     }
                 }
-                // 3) JSON-lite
+
+                // 4) JSON-lite fallback
                 if (!ok) {
-                    std::string s(buffer.data(), bytes);
                     ok = TryParseStudio_JsonLite(s, quats, poss, hasPos);
                     studioParsed = ok;
                     if (ok && hasPos) {
@@ -451,7 +752,8 @@ static void UDPLoop(unsigned short port)
                         g_lastPacketHadPos = true;
                     }
                 }
-                // 4) RAW fallback
+
+                // 5) RAW fallback
                 if (!ok) {
                     ok = TryParseRawQuats(buffer.data(), bytes, quats);
                     hasPos = false;
@@ -515,281 +817,10 @@ static void StopUDPThread()
     if (g_udpThread.joinable()) g_udpThread.join();
 }
 
-// ---------------- Parsers (tekst/json/raw) ----------------
-// Tekst: "Bone; q=qx,qy,qz,qw; pos=px,py,pz | Bone2; position=...; quat=..."
-static bool TryParseStudio_TextQP(const std::string& msg,
-    std::vector<glm::quat>& outQ,
-    std::vector<glm::vec3>& outP,
-    bool& outHasPos)
-{
-    if (find_ci(msg, "q=") == std::string::npos && find_ci(msg, "quat=") == std::string::npos)
-        return false;
-
-    outQ.clear();
-    outP.clear();
-    outHasPos = false;
-
-    size_t start = 0;
-    while (start < msg.size()) {
-        size_t sep = msg.find('|', start);
-        std::string token = (sep == std::string::npos) ? msg.substr(start) : msg.substr(start, sep - start);
-        start = (sep == std::string::npos) ? msg.size() : sep + 1;
-        if (token.empty()) continue;
-
-        size_t semi = token.find(';');
-        std::string rest = (semi == std::string::npos) ? token : token.substr(semi + 1);
-
-        for (char& c : rest) { if (c == '(' || c == ')' || c == ';') c = ' '; }
-
-        glm::quat q(1, 0, 0, 0);
-        glm::vec3 p(0.0f);
-
-        auto parseVec = [](const std::string& s)->glm::vec4 {
-            std::istringstream iss(s);
-            float a = 0, b = 0, c = 0, d = 0;
-            iss >> a >> b >> c >> d;
-            return glm::vec4(a, b, c, d);
-            };
-
-        {
-            size_t qpos = find_ci(rest, "q=");
-            if (qpos == std::string::npos) qpos = find_ci(rest, "quat=");
-            if (qpos != std::string::npos) {
-                size_t eq = rest.find('=', qpos);
-                size_t end = rest.find_first_of("|", (eq == std::string::npos ? qpos + 2 : eq + 1));
-                std::string vals = rest.substr((eq == std::string::npos ? qpos + 2 : eq + 1),
-                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? qpos + 2 : eq + 1));
-                std::replace(vals.begin(), vals.end(), ',', ' ');
-                glm::vec4 v = parseVec(vals);
-                q = glm::normalize(glm::quat(v.w, v.x, v.y, v.z));
-            }
-        }
-        {
-            size_t ppos = find_ci(rest, "position=");
-            std::string key = "position=";
-            if (ppos == std::string::npos) { ppos = find_ci(rest, "pos="); key = "pos="; }
-            if (ppos == std::string::npos) { ppos = find_ci(rest, "p=");   key = "p="; }
-            if (ppos != std::string::npos) {
-                size_t eq = rest.find('=', ppos);
-                size_t end = rest.find_first_of("|", (eq == std::string::npos ? ppos + key.size() : eq + 1));
-                std::string vals = rest.substr((eq == std::string::npos ? ppos + key.size() : eq + 1),
-                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? ppos + key.size() : eq + 1));
-                std::replace(vals.begin(), vals.end(), ',', ' ');
-                std::istringstream iss(vals);
-                float x = 0, y = 0, z = 0;
-                if (iss >> x >> y >> z) { p = glm::vec3(x, y, z); outHasPos = true; }
-            }
-        }
-
-        outQ.push_back(q);
-        outP.push_back(p);
-    }
-    return !outQ.empty();
-}
-
-static bool TryParseStudio_JsonLite(const std::string& msg,
-    std::vector<glm::quat>& outQ,
-    std::vector<glm::vec3>& outP,
-    bool& outHasPos)
-{
-    outQ.clear();
-    outP.clear();
-    outHasPos = false;
-
-    auto grab_array_after_key = [](const std::string& s, const std::string& key, size_t from, std::vector<float>& out) -> size_t {
-        out.clear();
-        size_t k = find_ci(s, key, from);
-        if (k == std::string::npos) return std::string::npos;
-        size_t l = s.find('[', k);
-        if (l == std::string::npos) return std::string::npos;
-        size_t r = s.find(']', l + 1);
-        if (r == std::string::npos) return std::string::npos;
-        std::string inner = s.substr(l + 1, r - l - 1);
-        std::replace(inner.begin(), inner.end(), ',', ' ');
-        std::istringstream iss(inner);
-        float v;
-        while (iss >> v) out.push_back(v);
-        return r + 1;
-        };
-
-    auto grab_object_xyz = [](const std::string& s, const std::string& key, size_t from, glm::vec3& out, bool& present)->size_t {
-        present = false;
-        out = glm::vec3(0);
-        size_t k = find_ci(s, key, from);
-        if (k == std::string::npos) return std::string::npos;
-        size_t lb = s.find('{', k);
-        size_t rb = (lb == std::string::npos ? std::string::npos : s.find('}', lb + 1));
-        if (lb == std::string::npos || rb == std::string::npos) return std::string::npos;
-        std::string obj = s.substr(lb + 1, rb - lb - 1);
-
-        auto get_val = [&](const char* kk, float& outf)->bool {
-            size_t p = find_ci(obj, kk);
-            if (p == std::string::npos) return false;
-            size_t colon = obj.find(':', p);
-            if (colon == std::string::npos) return false;
-            std::string tail = obj.substr(colon + 1);
-            for (char& c : tail) if (c == ',' || c == '}') c = ' ';
-            std::istringstream iss(tail);
-            if (iss >> outf) return true;
-            return false;
-            };
-
-        float x = 0, y = 0, z = 0;
-        bool okx = get_val("\"x\"", x);
-        bool oky = get_val("\"y\"", y);
-        bool okz = get_val("\"z\"", z);
-        if (okx && oky && okz) { out = glm::vec3(x, y, z); present = true; }
-        return rb + 1;
-        };
-
-    auto grab_object_xyzw = [](const std::string& s, const std::string& key, size_t from, glm::quat& q, bool& present)->size_t {
-        present = false;
-        q = glm::quat(1, 0, 0, 0);
-        size_t k = find_ci(s, key, from);
-        if (k == std::string::npos) return std::string::npos;
-        size_t lb = s.find('{', k);
-        size_t rb = (lb == std::string::npos ? std::string::npos : s.find('}', lb + 1));
-        if (lb == std::string::npos || rb == std::string::npos) return std::string::npos;
-        std::string obj = s.substr(lb + 1, rb - lb - 1);
-
-        auto get_val = [&](const char* kk, float& out)->bool {
-            size_t p = find_ci(obj, kk);
-            if (p == std::string::npos) return false;
-            size_t colon = obj.find(':', p);
-            if (colon == std::string::npos) return false;
-            std::string tail = obj.substr(colon + 1);
-            for (char& c : tail) if (c == ',' || c == '}') c = ' ';
-            std::istringstream iss(tail);
-            if (iss >> out) return true;
-            return false;
-            };
-
-        float x = 0, y = 0, z = 0, w = 1;
-        bool okx = get_val("\"x\"", x);
-        bool oky = get_val("\"y\"", y);
-        bool okz = get_val("\"z\"", z);
-        bool odw = get_val("\"w\"", w);
-        if (okx && oky && okz && odw) { q = glm::normalize(glm::quat(w, x, y, z)); present = true; }
-        return rb + 1;
-        };
-
-    // Object-vorm
-    {
-        size_t pos = 0;
-        bool any = false;
-        while (true) {
-            glm::quat q;
-            bool hasQ = false;
-            size_t next = grab_object_xyzw(msg, "\"rotation\"", pos, q, hasQ);
-            if (next == std::string::npos) break;
-            pos = next;
-            glm::vec3 p(0);
-            bool hasP = false;
-            size_t afterP = grab_object_xyz(msg, "\"position\"", pos, p, hasP);
-            if (hasQ) {
-                outQ.push_back(q);
-                outP.push_back(p);
-                outHasPos |= hasP;
-                any = true;
-            }
-            if (afterP != std::string::npos) pos = afterP;
-        }
-        if (any) {
-            if (outP.size() < outQ.size()) outP.resize(outQ.size(), glm::vec3(0, 0.001f, 0));
-            return true;
-        }
-    }
-
-    // Keyed arrays
-    {
-        size_t pos = 0;
-        std::vector<float> arr;
-        bool any = false;
-        while (true) {
-            size_t afterR = grab_array_after_key(msg, "\"rotation\"", pos, arr);
-            if (afterR == std::string::npos) break;
-            glm::quat q(1, 0, 0, 0);
-            if (arr.size() == 4) q = glm::normalize(glm::quat(arr[3], arr[0], arr[1], arr[2]));
-            glm::vec3 p(0);
-            size_t afterP = grab_array_after_key(msg, "\"position\"", afterR, arr);
-            if (afterP != std::string::npos && arr.size() == 3) {
-                p = glm::vec3(arr[0], arr[1], arr[2]);
-                outHasPos = true;
-                pos = afterP;
-            }
-            else pos = afterR;
-            outQ.push_back(q);
-            outP.push_back(p);
-            any = true;
-        }
-        if (any) {
-            if (outP.size() < outQ.size()) outP.resize(outQ.size(), glm::vec3(0, 0.001f, 0));
-            return true;
-        }
-    }
-
-    // Losse blokken [x,y,z,w] en [x,y,z]
-    {
-        size_t p = 0;
-        std::vector<float> nums;
-        bool any = false;
-        while (true) {
-            size_t l = msg.find('[', p);
-            if (l == std::string::npos) break;
-            size_t r = msg.find(']', l + 1);
-            if (r == std::string::npos) break;
-            std::string inner = msg.substr(l + 1, r - l - 1);
-            std::replace(inner.begin(), inner.end(), ',', ' ');
-            nums.clear();
-            std::istringstream iss(inner);
-            float v;
-            while (iss >> v) nums.push_back(v);
-            if (nums.size() == 4) outQ.emplace_back(glm::normalize(glm::quat(nums[3], nums[0], nums[1], nums[2])));
-            else if (nums.size() == 3) {
-                outP.emplace_back(nums[0], nums[1], nums[2]);
-                outHasPos = true;
-            }
-            any = true;
-            p = r + 1;
-        }
-        if (any) {
-            if (outP.size() < outQ.size()) outP.resize(outQ.size(), glm::vec3(0, 0.001f, 0));
-            return !outQ.empty();
-        }
-    }
-
-    return false;
-}
-
-// RAW: float stream qx,qy,qz,qw
-static bool TryParseRawQuats(const char* data, int bytes, std::vector<glm::quat>& outQ)
-{
-    const int step = 16;
-    if (bytes < step) return false;
-    int n = bytes / step;
-    if (n < 3) return false;
-
-    outQ.clear();
-    outQ.reserve(n);
-    for (int i = 0; i < n; ++i) {
-        float x, y, z, w;
-        std::memcpy(&x, data + i * step + 0, sizeof(float));
-        std::memcpy(&y, data + i * step + 4, sizeof(float));
-        std::memcpy(&z, data + i * step + 8, sizeof(float));
-        std::memcpy(&w, data + i * step + 12, sizeof(float));
-        glm::quat q = glm::quat(w, x, y, z);
-        float l2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
-        if (l2 < 1e-6f) q = glm::quat(1, 0, 0, 0);
-        else q = glm::normalize(q);
-        outQ.push_back(q);
-    }
-    return true;
-}
-
 // ---------------- MAIN ----------------
 int main()
 {
-    // Start: Studio mode (q + pos via OSC/Text/JSON)
+    // Start: Studio mode (JSON/OSC/Text)
     StartUDPThread(STUDIO_PORT, false);
 
     // Unity UDP
@@ -843,7 +874,7 @@ int main()
         if (!g_directMode.load()) {
             auto now = clock_ti::now();
             float since = std::chrono::duration<float>(now - g_studioLastPacketTime).count();
-            if (since > 1.0f) g_studioConnected.store(false);
+            if (since > 5.0f) g_studioConnected.store(false); // iets ruimer
         }
 
         // RX-rate (ongeveer)

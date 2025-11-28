@@ -81,7 +81,7 @@ void DrawSkeletonHierarchical() {
     const int cappedCount = (int)std::min(rotations.size(), g_boneHierarchy.size());
     if (cappedCount <= 1) return;
 
-    // Stuur (optioneel) naar Unity met zelfde cappedCount
+    // Optioneel ook naar Unity sturen
     if ((int)rotations.size() > cappedCount) {
         std::vector<glm::quat> clipped(rotations.begin(), rotations.begin() + cappedCount);
         SendUnityFrame(clipped);
@@ -125,7 +125,8 @@ void DrawBoneDataWindow() {
     ImGui::Begin("Bone Data (debug)", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::Text("Bones in buffer: %zu (hierarchy supports %zu)", copy.size(), g_boneHierarchy.size());
     if (copy.size() < g_boneHierarchy.size()) {
-        ImGui::TextColored(ImVec4(1, 0.8f, 0, 1), "Let op: minder quats dan %zu = rendering capped.",
+        ImGui::TextColored(ImVec4(1, 0.8f, 0, 1),
+            "Let op: minder quats dan %zu = rendering capped.",
             g_boneHierarchy.size());
     }
     ImGui::Separator();

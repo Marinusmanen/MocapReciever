@@ -7,7 +7,7 @@ std::vector<CalibrationOffset> g_calibrationOffsets;
 std::mutex g_skeletonMutex;
 std::atomic<bool> g_isCalibrated{ false };
 std::atomic<bool> g_hasReceivedData{ false };
-std::atomic<bool> g_hasPositions{ false }; // <--- toegevoegd
+std::atomic<bool> g_hasPositions{ false };
 
 void ApplyCalibration() {
     if (!g_isCalibrated.load()) return;
