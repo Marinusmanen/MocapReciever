@@ -11,10 +11,10 @@
 #include <glm/gtx/quaternion.hpp>
 #include <vector>
 #include <string>
-#include <algorithm>   // <-- nodig voor std::min
+#include <algorithm>
 #include "imgui.h"
 
-// 19 bone hierarchy (parent indices)
+// 19-bone hiërarchie (parent indices)
 struct BoneNode { std::string name; glm::vec3 offset; int parentIndex; };
 
 static const std::vector<BoneNode> g_boneHierarchy = {
@@ -39,65 +39,65 @@ static const std::vector<BoneNode> g_boneHierarchy = {
     {"right_lower_leg",{0,-0.42f,0},17}
 };
 
-// Safe helper cap op aantal beschikbare botten
-static glm::vec3 GetBoneWorldPosCapped(int index,
-    const std::vector<glm::quat>& rotations,
-    int cappedCount)
-{
-    if (index < 0 || index >= cappedCount) return glm::vec3(0.0f);
+// Fallback hiërarchische wereld-pos (alleen rotaties + offsets)
+static glm::vec3 GetBoneWorldPosHier(int index, const std::vector<glm::quat>& rotations) {
+    if (index < 0 || index >= (int)g_boneHierarchy.size()) return glm::vec3(0);
     const BoneNode& bn = g_boneHierarchy[index];
     glm::vec3 local = bn.offset;
     if (bn.parentIndex == -1) return local;
-
-    // recuseer veilig
-    glm::vec3 parentPos = GetBoneWorldPosCapped(bn.parentIndex, rotations, cappedCount);
-
-    // pak parent rot, maar alleen als aanwezig binnen cappedCount
-    glm::quat parentRot = glm::quat(1, 0, 0, 0);
-    if (bn.parentIndex >= 0 && bn.parentIndex < (int)rotations.size())
-        parentRot = rotations[bn.parentIndex];
-
+    glm::quat parentRot = rotations[bn.parentIndex];
+    glm::vec3 parentPos = GetBoneWorldPosHier(bn.parentIndex, rotations);
     return parentPos + parentRot * local;
 }
 
 void DrawSkeletonHierarchical() {
     std::vector<glm::quat> rotations;
+    std::vector<glm::vec3> positions;
+    bool hasPos = false;
+
     {
         std::lock_guard<std::mutex> lk(g_skeletonMutex);
         if (!g_hasReceivedData.load() || g_skeleton.empty()) return;
-        rotations.reserve(g_skeleton.size());
-        for (const auto& b : g_skeleton) rotations.push_back(b.rotation);
+
+        const size_t capped = std::min(g_skeleton.size(), g_boneHierarchy.size());
+        rotations.reserve(capped);
+        positions.reserve(capped);
+
+        for (size_t i = 0; i < capped; ++i) {
+            rotations.push_back(g_skeleton[i].rotation);
+            positions.push_back(g_skeleton[i].position);
+        }
+        hasPos = g_hasPositions.load();
     }
 
-    // Cap op wat we en hebben en wat de hierarchie kent
-    const int cappedCount = (int)std::min(rotations.size(), g_boneHierarchy.size());
-    if (cappedCount <= 1) return;
+    // Stuur rotaties naar Unity (capped)
+    SendUnityFrame(rotations);
 
-    // (optioneel) stuur naar Unity alleen wat we zeker hebben
-    if ((int)rotations.size() > cappedCount) {
-        std::vector<glm::quat> clipped(rotations.begin(), rotations.begin() + cappedCount);
-        SendUnityFrame(clipped);
-    }
-    else {
-        SendUnityFrame(rotations);
-    }
-
-    // draw OpenGL skeleton
+    // Tekenen
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     glTranslatef(0, -0.3f, -2.8f);
     glLineWidth(2.0f);
 
+    const int cappedCount = (int)std::min(rotations.size(), g_boneHierarchy.size());
+    if (cappedCount <= 1) return;
+
     glBegin(GL_LINES);
     for (int i = 0; i < cappedCount; ++i) {
         int p = g_boneHierarchy[i].parentIndex;
-        if (p < 0) continue;                  // root heeft geen lijn
-        if (p >= cappedCount) continue;       // parent valt buiten beschikbare data
+        if (p < 0 || p >= cappedCount) continue;
 
-        glm::vec3 start = GetBoneWorldPosCapped(p, rotations, cappedCount);
-        glm::vec3 end = GetBoneWorldPosCapped(i, rotations, cappedCount);
+        glm::vec3 start, end;
 
-        // color hash
+        if (hasPos) {
+            start = positions[p];
+            end = positions[i];
+        }
+        else {
+            start = GetBoneWorldPosHier(p, rotations);
+            end = GetBoneWorldPosHier(i, rotations);
+        }
+
         size_t h = std::hash<std::string>{}(g_boneHierarchy[i].name);
         glColor3f(((h >> 0) & 0xFF) / 255.0f, ((h >> 8) & 0xFF) / 255.0f, ((h >> 16) & 0xFF) / 255.0f);
 
@@ -109,18 +109,20 @@ void DrawSkeletonHierarchical() {
 
 void DrawBoneDataWindow() {
     std::vector<Bone> copy;
+    bool hasPos = false;
     {
         std::lock_guard<std::mutex> lk(g_skeletonMutex);
         copy = g_skeleton;
+        hasPos = g_hasPositions.load();
     }
 
     ImGui::Begin("Bone Data (debug)", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::Text("Bones in buffer: %zu (hierarchy supports %zu)", copy.size(), g_boneHierarchy.size());
-    if (copy.size() < g_boneHierarchy.size()) {
-        ImGui::TextColored(ImVec4(1, 0.8f, 0, 1), "Let op: minder quats dan 19 = rendering capped.");
-    }
+    ImGui::Text("Bones: %zu (hierarchy=%zu)", copy.size(), g_boneHierarchy.size());
+    ImGui::Text("Positions active: %s", hasPos ? "YES" : "NO");
     ImGui::Separator();
-    for (size_t i = 0; i < copy.size(); ++i) {
+
+    const size_t showN = std::min(copy.size(), (size_t)19);
+    for (size_t i = 0; i < showN; ++i) {
         const Bone& b = copy[i];
         ImGui::Text("[%02zu] %s q=(%.4f,%.4f,%.4f,%.4f) pos=(%.3f,%.3f,%.3f)",
             i, b.name.c_str(), b.rotation.w, b.rotation.x, b.rotation.y, b.rotation.z,
