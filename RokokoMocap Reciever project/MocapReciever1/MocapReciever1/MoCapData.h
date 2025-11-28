@@ -6,26 +6,32 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+// Aantal botten in ons skeleton (gebruik overal dezelfde constante)
+constexpr int BONE_COUNT = 20;
+
+// ---------------- Bone Struct ----------------
 struct Bone {
     std::string name;
-    glm::quat  rotation;  // local rotation
-    glm::vec3  position;  // absolute joint position (Studio) of fallback (kleine offset)
-    Bone() : rotation(1, 0, 0, 0), position(0.0f, 0.001f, 0.0f) {}
-    Bone(const std::string& n, const glm::quat& r) : name(n), rotation(r), position(0.0f, 0.001f, 0.0f) {}
+    glm::quat rotation;   // local rotation
+    glm::vec3 position;   // optional
+
+    Bone() : rotation(1, 0, 0, 0), position(0.0f) {}
+    Bone(const std::string& n, const glm::quat& r) : name(n), rotation(r), position(0.0f) {}
 };
 
+// ---------------- Calibration Offset ----------------
 struct CalibrationOffset {
-    glm::quat offset; // final = source * offset
+    glm::quat offset; // applied as final = source * offset
     CalibrationOffset() : offset(1, 0, 0, 0) {}
 };
 
-// Globals
-extern std::vector<Bone>               g_skeleton;
-extern std::vector<CalibrationOffset>  g_calibrationOffsets;
-extern std::mutex                      g_skeletonMutex;
-extern std::atomic<bool>               g_isCalibrated;
-extern std::atomic<bool>               g_hasReceivedData;
-extern std::atomic<bool>               g_hasPositions;
+// ---------------- Globals ----------------
+extern std::vector<Bone> g_skeleton;
+extern std::vector<CalibrationOffset> g_calibrationOffsets;
+extern std::mutex g_skeletonMutex;
+extern std::atomic<bool> g_isCalibrated;
+extern std::atomic<bool> g_hasReceivedData;
+extern std::atomic<bool> g_hasPositions;   // true als we echte posities hebben
 
-
+// Apply calibration in-place
 void ApplyCalibration();
