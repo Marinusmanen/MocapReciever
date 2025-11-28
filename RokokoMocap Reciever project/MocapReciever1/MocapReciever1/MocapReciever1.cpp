@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstring>
 #include <cmath>
+#include <cctype>    // tolower
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -57,19 +58,27 @@ static std::thread g_udpThread;
 
 // Smoothing
 static bool  g_enableSmoothing = true;
-static float g_smoothingTau = 0.05f; // sneller
-static float g_minSlerpAlpha = 0.30f; // hogere ondergrens => minder lag
+static float g_smoothingTau = 0.05f;  // sneller
+static float g_minSlerpAlpha = 0.30f;  // hogere ondergrens => minder lag
 static clock_ti::time_point g_lastFrameTime = clock_ti::now();
 static std::vector<glm::quat> g_prevQuats;
 
-// --------- Studio connection monitor ----------
-static std::atomic<bool> g_studioConnected{ false };
-static std::atomic<uint64_t> g_studioRxCount{ 0 };   // totaal # geldige Studio-packets
-static clock_ti::time_point g_studioLastPacketTime = clock_ti::now();
-static std::mutex g_statMtx;
-static std::string g_lastSenderIP = "-";
-static uint16_t    g_lastSenderPort = 0;
-// ---------------------------------------------
+// Studio connection monitor
+static std::atomic<bool>     g_studioConnected{ false };
+static std::atomic<uint64_t> g_studioRxCount{ 0 };
+static clock_ti::time_point  g_studioLastPacketTime = clock_ti::now();
+static std::mutex            g_statMtx;
+static std::string           g_lastSenderIP = "-";
+static uint16_t              g_lastSenderPort = 0;
+
+// ---------------- helpers (case-insensitive find) ----------------
+static inline std::string tolower_str(std::string s) { for (char& c : s)c = (char)tolower((unsigned char)c); return s; }
+static size_t find_ci(const std::string& hay, const std::string& needle, size_t from = 0) {
+    std::string H = tolower_str(hay);
+    std::string N = tolower_str(needle);
+    return H.find(N, from);
+}
+// ----------------------------------------------------------------
 
 // Forward decls
 static void StartUDPThread(unsigned short port, bool directMode);
@@ -84,6 +93,7 @@ static bool TryParseStudio_TextQP(const std::string& msg, std::vector<glm::quat>
 static bool TryParseStudio_JsonLite(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos);
 static bool TryParseRawQuats(const char* data, int bytes, std::vector<glm::quat>& outQ);
 
+// ---------------- Calibrate ----------------
 static void CalibrateRestPose()
 {
     std::lock_guard<std::mutex> lk(g_skeletonMutex);
@@ -148,14 +158,14 @@ static void CommitSkeleton(const std::vector<glm::quat>& quats,
             g_skeleton[i].name = std::string("bone_") + std::to_string(i);
     }
 
-    g_hasPositions.store(positionsValid);
+    g_hasPositions.store(positionsValid && positions.size() >= count);
     g_hasReceivedData.store(true);
 
     // Stuur naar Unity (alleen rotaties)
     SendUnityFrame(quats);
 }
 
-// ---------------- UDP ----------------
+// ---------------- UDP Loop ----------------
 static void UDPLoop(unsigned short port)
 {
     WSADATA wsa;
@@ -188,10 +198,7 @@ static void UDPLoop(unsigned short port)
         fd_set rd; FD_ZERO(&rd); FD_SET(sock, &rd);
         timeval tv{ 0, 200000 };
         int sel = select((int)sock + 1, &rd, nullptr, nullptr, &tv);
-        if (sel <= 0) {
-            // idle: niets te doen
-            continue;
-        }
+        if (sel <= 0) { continue; }
 
         if (FD_ISSET(sock, &rd)) {
             sockaddr_in src{}; int slen = sizeof(src);
@@ -229,7 +236,7 @@ static void UDPLoop(unsigned short port)
 
             if (!ok) continue;
 
-            // --- Studio connection stats (alleen bij studioParsed) ---
+            // Studio connection stats (alleen bij studioParsed)
             if (!g_directMode.load() && studioParsed) {
                 g_studioLastPacketTime = clock_ti::now();
                 g_studioConnected.store(true);
@@ -241,7 +248,6 @@ static void UDPLoop(unsigned short port)
                 g_lastSenderIP = ipbuf;
                 g_lastSenderPort = ntohs(src.sin_port);
             }
-            // ---------------------------------------------------------
 
             CommitSkeleton(quats, poss, hasPos);
         }
@@ -284,10 +290,13 @@ static void StopUDPThread()
 }
 
 // ---------------- Parsers ----------------
-// Tekst: "Bone; q=x,y,z,w; pos=x,y,z | Bone2; pos=...; q=..."
+// Tekst: "Bone; q=qx,qy,qz,qw; pos=px,py,pz | Bone2; position=...; quat=..."
 static bool TryParseStudio_TextQP(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos)
 {
-    if (msg.find(';') == std::string::npos) return false;
+    // moet op z’n minst iets van q=/quat= bevatten
+    if (find_ci(msg, "q=") == std::string::npos && find_ci(msg, "quat=") == std::string::npos)
+        return false;
+
     outQ.clear(); outP.clear(); outHasPos = false;
 
     size_t start = 0;
@@ -297,33 +306,38 @@ static bool TryParseStudio_TextQP(const std::string& msg, std::vector<glm::quat>
         start = (sep == std::string::npos) ? msg.size() : sep + 1;
         if (token.empty()) continue;
 
+        // strip "naam;" deel (optioneel)
         size_t semi = token.find(';');
-        if (semi == std::string::npos) continue;
+        std::string rest = (semi == std::string::npos) ? token : token.substr(semi + 1);
 
-        std::string rest = token.substr(semi + 1); // na de naam
         glm::quat q(1, 0, 0, 0);
         glm::vec3 p(0.0f);
 
-        // q=
+        // q= of quat=
         {
-            size_t qpos = rest.find("q=");
+            size_t qpos = find_ci(rest, "q=");
+            if (qpos == std::string::npos) qpos = find_ci(rest, "quat=");
             if (qpos != std::string::npos) {
-                size_t end = rest.find_first_of("|;", qpos + 2);
-                std::string vals = rest.substr(qpos + 2, (end == std::string::npos ? rest.size() : end) - (qpos + 2));
+                size_t eq = rest.find('=', qpos);
+                size_t end = rest.find_first_of("|;", (eq == std::string::npos ? qpos + 2 : eq + 1));
+                std::string vals = rest.substr((eq == std::string::npos ? qpos + 2 : eq + 1),
+                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? qpos + 2 : eq + 1));
                 std::replace(vals.begin(), vals.end(), ',', ' ');
                 std::istringstream iss(vals);
                 float x, y, z, w; if (iss >> x >> y >> z >> w) q = glm::normalize(glm::quat(w, x, y, z));
             }
         }
-        // p= of pos=
+        // pos=/position=/p=
         {
-            size_t ppos = rest.find("pos=");
-            if (ppos == std::string::npos) ppos = rest.find("p=");
+            size_t ppos = find_ci(rest, "position=");
+            std::string key = "position=";
+            if (ppos == std::string::npos) { ppos = find_ci(rest, "pos="); key = "pos="; }
+            if (ppos == std::string::npos) { ppos = find_ci(rest, "p=");   key = "p="; }
             if (ppos != std::string::npos) {
-                const bool isPos = (rest.compare(ppos, 4, "pos=") == 0);
-                size_t end = rest.find_first_of("|;", ppos + (isPos ? 4 : 2));
-                std::string vals = rest.substr(ppos + (isPos ? 4 : 2),
-                    (end == std::string::npos ? rest.size() : end) - (ppos + (isPos ? 4 : 2)));
+                size_t eq = rest.find('=', ppos);
+                size_t end = rest.find_first_of("|;", (eq == std::string::npos ? ppos + key.size() : eq + 1));
+                std::string vals = rest.substr((eq == std::string::npos ? ppos + key.size() : eq + 1),
+                    (end == std::string::npos ? rest.size() : end) - (eq == std::string::npos ? ppos + key.size() : eq + 1));
                 std::replace(vals.begin(), vals.end(), ',', ' ');
                 std::istringstream iss(vals);
                 float x, y, z; if (iss >> x >> y >> z) { p = glm::vec3(x, y, z); outHasPos = true; }
@@ -336,33 +350,61 @@ static bool TryParseStudio_TextQP(const std::string& msg, std::vector<glm::quat>
     return !outQ.empty();
 }
 
-// JSON-achtig: blokken [x,y,z,w] (quat) en [x,y,z] (pos) in volgorde per bone
+// JSON: 1) met keys "rotation":[x,y,z,w], "position":[x,y,z], of
+//       2) losse blokken [x,y,z,w] en [x,y,z] (gemixte volgorde)
 static bool TryParseStudio_JsonLite(const std::string& msg, std::vector<glm::quat>& outQ, std::vector<glm::vec3>& outP, bool& outHasPos)
 {
     outQ.clear(); outP.clear(); outHasPos = false;
-    size_t pos = 0; std::vector<float> nums;
 
+    // 1) key/value arrays
+    size_t pos = 0; bool found = false;
     while (true) {
-        size_t p = msg.find('[', pos);
-        if (p == std::string::npos) break;
-        size_t q = msg.find(']', p + 1);
-        if (q == std::string::npos) break;
+        size_t rkey = find_ci(msg, "\"rotation\"", pos);
+        if (rkey == std::string::npos) break;
+        size_t lbr = msg.find('[', rkey);
+        size_t rbr = (lbr == std::string::npos ? std::string::npos : msg.find(']', lbr));
+        if (lbr == std::string::npos || rbr == std::string::npos) break;
+        std::string rarr = msg.substr(lbr + 1, rbr - lbr - 1);
+        std::replace(rarr.begin(), rarr.end(), ',', ' ');
+        float rx, ry, rz, rw; { std::istringstream iss(rarr); if (!(iss >> rx >> ry >> rz >> rw)) break; }
+        glm::quat q = glm::normalize(glm::quat(rw, rx, ry, rz));
 
-        nums.clear();
-        std::string inner = msg.substr(p + 1, q - p - 1);
-        std::istringstream iss(inner);
-        float v;
-        while (iss >> v) { nums.push_back(v); if (iss.peek() == ',') iss.get(); }
+        glm::vec3 p(0.0f);
+        size_t pkey = find_ci(msg, "\"position\"", rbr);
+        if (pkey != std::string::npos) {
+            size_t pl = msg.find('[', pkey), pr = (pl == std::string::npos ? std::string::npos : msg.find(']', pl));
+            if (pl != std::string::npos && pr != std::string::npos) {
+                std::string parr = msg.substr(pl + 1, pr - pl - 1);
+                std::replace(parr.begin(), parr.end(), ',', ' ');
+                float px, py, pz; std::istringstream piss(parr);
+                if (piss >> px >> py >> pz) { p = glm::vec3(px, py, pz); outHasPos = true; }
+                pos = pr + 1;
+            }
+            else pos = rbr + 1;
+        }
+        else pos = rbr + 1;
 
-        if (nums.size() == 4) {
-            outQ.emplace_back(glm::normalize(glm::quat(nums[3], nums[0], nums[1], nums[2])));
-        }
-        else if (nums.size() == 3) {
-            outP.emplace_back(nums[0], nums[1], nums[2]);
-            outHasPos = true;
-        }
-        pos = q + 1;
+        outQ.push_back(q); outP.push_back(p);
+        found = true;
     }
+
+    // 2) fallback: losse blokken
+    if (!found) {
+        size_t p = 0; std::vector<float> nums;
+        while (true) {
+            size_t l = msg.find('[', p); if (l == std::string::npos) break;
+            size_t r = msg.find(']', l + 1); if (r == std::string::npos) break;
+            std::string inner = msg.substr(l + 1, r - l - 1);
+            std::replace(inner.begin(), inner.end(), ',', ' ');
+            nums.clear();
+            std::istringstream iss(inner); float v; while (iss >> v) nums.push_back(v);
+
+            if (nums.size() == 4) outQ.emplace_back(glm::normalize(glm::quat(nums[3], nums[0], nums[1], nums[2])));
+            else if (nums.size() == 3) { outP.emplace_back(nums[0], nums[1], nums[2]); outHasPos = true; }
+            p = r + 1;
+        }
+    }
+
     if (outP.size() < outQ.size()) outP.resize(outQ.size(), glm::vec3(0.0f, 0.001f, 0.0f));
     return !outQ.empty();
 }
@@ -403,7 +445,7 @@ int main()
     if (!glfwInit()) { std::cerr << "GLFW init failed\n"; return -1; }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-    GLFWwindow* window = glfwCreateWindow(1000, 700, "MoCap Receiver (fast)", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1000, 700, "MarinosMoCapReciever (MMCR)", nullptr, nullptr);
     if (!window) { std::cerr << "Window create failed\n"; return -1; }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
@@ -448,14 +490,13 @@ int main()
             if (since > 1.0f) g_studioConnected.store(false);
         }
 
-        // RX-rate berekenen (ongeveer)
+        // RX-rate (ongeveer)
         {
             auto now = clock_ti::now();
             float dt = std::max(1e-3f, std::chrono::duration<float>(now - lastShownTime).count());
             if (dt >= 0.5f) {
                 uint64_t cur = g_studioRxCount.load();
                 float hz = (float)(cur - lastCountShown) / dt;
-                // klein beetje smoothing op display
                 rxHzSmoothed = 0.6f * rxHzSmoothed + 0.4f * hz;
                 lastCountShown = cur;
                 lastShownTime = now;
@@ -484,7 +525,7 @@ int main()
         ImGui::SliderFloat("Tau (s)", &g_smoothingTau, 0.005f, 0.5f);
         ImGui::SliderFloat("Min alpha", &g_minSlerpAlpha, 0.0f, 1.0f);
 
-        // --- Studio connection panel ---
+        // Studio connection panel
         if (!g_directMode.load()) {
             bool ok = g_studioConnected.load();
             ImVec4 col = ok ? ImVec4(0.1f, 0.8f, 0.2f, 1.0f) : ImVec4(0.9f, 0.2f, 0.2f, 1.0f);
@@ -500,7 +541,6 @@ int main()
             ImGui::Separator();
             ImGui::Text("RAW mode active (no Studio connection check).");
         }
-        // ------------------------------
 
         ImGui::Text("Has data: %s", g_hasReceivedData.load() ? "YES" : "NO");
         ImGui::Text("Positions: %s", g_hasPositions.load() ? "YES" : "NO");

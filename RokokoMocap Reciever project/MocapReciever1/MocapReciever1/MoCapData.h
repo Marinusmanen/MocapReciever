@@ -25,6 +25,7 @@ extern std::vector<CalibrationOffset>  g_calibrationOffsets;
 extern std::mutex                      g_skeletonMutex;
 extern std::atomic<bool>               g_isCalibrated;
 extern std::atomic<bool>               g_hasReceivedData;
-extern std::atomic<bool>               g_hasPositions;     // <--- nieuw
+extern std::atomic<bool>               g_hasPositions;
+
 
 void ApplyCalibration();
