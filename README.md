@@ -8,18 +8,17 @@ and uses it to animate a 2D mannequin in real time.
 
 ## How it works
 1. Start the application.
-2. Connect a Rokoko suit to it. [how: Rokoko Studio live streaming? UDP port?]
-3. The mannequin on screen follows the movements of the suit.
+2. Open the Rokoko Studio application
+3. Connect the suit to Wifi
+4. Fill in "Port" the ID that shows in the Reciever software (Make sure your host device and the suit are connected to same Wifi)
+5. The mannequin on screen follows the movements of the suit.
 
 ## Technical overview
-- Language: C++ [standard, e.g. C++17]
+- Language: C++
 - Graphics/windowing: [library, e.g. SFML / SDL / raylib]
 - Networking: [protocol and port the data arrives on]
 - Data format: [e.g. JSON from Rokoko Studio, which joints are used]
 - Structure: [main loop → receive data → update skeleton → draw]
-
-## Build and run
-[compiler, dependencies, build command]
 
 ## A note on AI assistance
 This is one of my first C++ projects, and parts of the code were written with
